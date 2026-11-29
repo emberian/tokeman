@@ -2,14 +2,19 @@
 //! write from tokeman rebinds the item's partition to the tokeman binary,
 //! which makes Claude's next read ask for the login Keychain password.
 
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 
+use crate::process::output_bounded;
+
 const SECURITY: &str = "/usr/bin/security";
 const SERVICE: &str = "Claude Code-credentials";
+/// A Keychain call runs under the rotation lock; one that stalls must not
+/// hold it, and every launch behind it, for as long as it stalls.
+const TIMEOUT: Duration = Duration::from_secs(20);
 
 pub(super) enum Item {
     Document(Value),
@@ -18,10 +23,12 @@ pub(super) enum Item {
 }
 
 pub(super) fn read(account: &str) -> Result<Item> {
-    let output = Command::new(SECURITY)
-        .args(["find-generic-password", "-a", account, "-s", SERVICE, "-w"])
-        .output()
-        .context("could not run macOS security to read Claude's Keychain credential")?;
+    let output = output_bounded(
+        Command::new(SECURITY).args(["find-generic-password", "-a", account, "-s", SERVICE, "-w"]),
+        None,
+        TIMEOUT,
+    )
+    .context("could not run macOS security to read Claude's Keychain credential")?;
     match output.status.code() {
         Some(0) => parse_document(&output.stdout).map(Item::Document),
         // security returns the low byte of the OSStatus.
@@ -79,20 +86,13 @@ pub(super) fn write_command(account: &str, document: &Value) -> Result<String> {
 
 pub(super) fn write(account: &str, document: &Value) -> Result<()> {
     let command = write_command(account, document)?;
-    let mut child = Command::new(SECURITY)
-        .arg("-i")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("could not run macOS security to update Claude's Keychain credential")?;
-    let sent = child
-        .stdin
-        .take()
-        .expect("piped stdin")
-        .write_all(command.as_bytes());
-    let status = child.wait().context("could not wait for macOS security")?;
-    sent.context("could not send Claude's Keychain credential to macOS security")?;
+    let status = output_bounded(
+        Command::new(SECURITY).arg("-i"),
+        Some(command.into_bytes()),
+        TIMEOUT,
+    )
+    .context("could not update Claude's Keychain credential through macOS security")?
+    .status;
     ensure!(
         status.success(),
         "could not update Claude's Keychain credential ({status})"

@@ -18,6 +18,15 @@
   the previous one had just handed out.
 - A failed usage-endpoint read is logged with its status and the backoff it
   set.
+- A rotation cycle probes without the rotation lock and holds it only to
+  decide and write, against a fresh read of the accounts, settings and
+  cadence. Launches, `use`, `remove` and refreshes no longer wait out a
+  cycle's network reads (about 14 s each). Refresh-token redemption has its
+  own lock, and `rotate status` takes none.
+- Every helper program tokeman waits on (`security` for the Keychain,
+  `launchctl`, `plutil`, `claude --version`) runs through one bounded wait
+  that reads its output as it comes. A stalled Keychain call no longer holds
+  the rotation lock without limit.
 
 ### Devin and Grok Build
 

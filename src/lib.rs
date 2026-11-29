@@ -24,6 +24,7 @@ pub mod notice;
 pub mod observe;
 pub mod paths;
 pub mod policy;
+pub mod process;
 pub mod providers;
 pub mod quota;
 pub mod settings;

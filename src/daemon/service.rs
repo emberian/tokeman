@@ -14,9 +14,9 @@ use crate::paths;
 #[cfg(target_os = "macos")]
 use anyhow::{Context, anyhow, bail};
 #[cfg(target_os = "macos")]
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 #[cfg(target_os = "macos")]
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[cfg(target_os = "macos")]
 const CMD_TIMEOUT: Duration = Duration::from_secs(15);
@@ -25,27 +25,7 @@ const MAX_LAUNCHD_LOG_BYTES: u64 = 4 * 1024 * 1024;
 
 #[cfg(target_os = "macos")]
 fn run_bounded(program: &str, args: &[&str]) -> Result<Output> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("failed to start {program}"))?;
-    let deadline = Instant::now() + CMD_TIMEOUT;
-    loop {
-        if child.try_wait()?.is_some() {
-            return child
-                .wait_with_output()
-                .with_context(|| format!("failed to collect output from {program}"));
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("{program} timed out after {}s", CMD_TIMEOUT.as_secs());
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
+    crate::process::output_bounded(Command::new(program).args(args), None, CMD_TIMEOUT)
 }
 
 pub const LAUNCHER: &str = r#"#!/bin/sh

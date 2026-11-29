@@ -54,43 +54,20 @@ pub fn user_agent() -> &'static str {
 /// [`VERSION_QUERY_TIMEOUT`] for it. A unit test runs no installed program
 /// and identifies as the fallback version.
 fn installed_cli_version() -> Option<String> {
-    use std::io::Read;
     if cfg!(test) {
         return None;
     }
-    use std::process::{Command, Stdio};
     let binary = std::env::var("TOKEMAN_CLAUDE_BIN").unwrap_or_else(|_| "claude".into());
-    let mut child = Command::new(binary)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = stdout.read_to_string(&mut text);
-        text
-    });
-    let deadline = std::time::Instant::now() + VERSION_QUERY_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    };
-    if !status.success() {
+    let output = crate::process::output_bounded(
+        std::process::Command::new(binary).arg("--version"),
+        None,
+        VERSION_QUERY_TIMEOUT,
+    )
+    .ok()?;
+    if !output.status.success() {
         return None;
     }
-    version_word(&reader.join().ok()?)
+    version_word(&String::from_utf8_lossy(&output.stdout))
 }
 
 /// The version in `claude --version` output (`2.1.322 (Claude Code)`): its
