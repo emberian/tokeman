@@ -116,6 +116,7 @@ pub fn login_account(name: &str, expires_at_ms: i64) -> Account {
             scopes: vec!["user:inference".into(), "user:profile".into()],
             error: None,
         }),
+        idle: None,
     }
 }
 
@@ -125,6 +126,7 @@ pub fn setup_account(name: &str) -> Account {
         name: name.into(),
         setup_key: Some(format!("sk-ant-oat01-setup-{name}")),
         login: None,
+        idle: None,
     }
 }
 
@@ -138,6 +140,7 @@ pub fn profile_only_account(name: &str, token: &str) -> Account {
             access_token: Some(token.into()),
             ..Login::default()
         }),
+        idle: None,
     }
 }
 

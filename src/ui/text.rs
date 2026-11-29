@@ -815,6 +815,12 @@ pub fn account_lines(
     if account.parked {
         head.push_str(&format!("  {DIM}parked{RESET}"));
     }
+    if let Some(reason) = &account.idle {
+        head.push_str(&format!(
+            "  {DIM}({reason}; `tokeman claude wake {}`){RESET}",
+            account.name
+        ));
+    }
     if account.held {
         head.push_str(&format!("  {GREEN}* {}{RESET}", held_note(account.service)));
     }
@@ -1023,6 +1029,11 @@ pub fn print_list(overview: &Overview) {
     print_headlines(overview);
     for account in &overview.accounts {
         let detail = match &account.reading {
+            _ if account.idle.is_some() => format!(
+                "{DIM}idle ({}); `tokeman claude wake {}`{RESET}",
+                account.idle.as_deref().unwrap_or_default(),
+                account.name
+            ),
             Some(reading) => format!(
                 "{}{}  {DIM}({}){RESET}",
                 reading

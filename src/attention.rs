@@ -205,7 +205,11 @@ pub fn find(overview: &Overview, now: i64) -> Vec<Attention> {
             found.push(Attention::RunsDry { service, at });
         }
     }
-    for account in &overview.accounts {
+    for account in overview
+        .accounts
+        .iter()
+        .filter(|account| account.idle.is_none())
+    {
         let Some(login) = &account.login else {
             continue;
         };

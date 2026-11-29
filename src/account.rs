@@ -126,6 +126,17 @@ pub struct Account {
     /// A `claude setup-token`: long-lived, inference-only.
     pub setup_key: Option<String>,
     pub login: Option<Login>,
+    /// Set aside: tokeman sends nothing for this account (no probe, usage
+    /// read or grant renewal) and never seats it, until `tokeman claude wake`.
+    pub idle: Option<Idle>,
+}
+
+/// Why and since when an account is idle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Idle {
+    pub reason: String,
+    /// Epoch seconds.
+    pub since: i64,
 }
 
 impl std::fmt::Debug for Account {
@@ -134,6 +145,7 @@ impl std::fmt::Debug for Account {
             .field("name", &self.name)
             .field("setup_key", &held(&self.setup_key))
             .field("login", &self.login)
+            .field("idle", &self.idle)
             .finish()
     }
 }
@@ -253,6 +265,10 @@ impl Account {
 
     pub fn is_refreshable(&self) -> bool {
         self.login.as_ref().is_some_and(Login::is_refreshable)
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.idle.is_some()
     }
 
     pub fn needs_refresh(&self, now_ms: i64) -> bool {
@@ -389,9 +405,8 @@ impl Fleet {
         match self.account_mut(name) {
             Some(account) => account.setup_key = Some(key),
             None => self.accounts.push(Account {
-                name: name.to_owned(),
                 setup_key: Some(key),
-                login: None,
+                ..Account::new(name)
             }),
         }
     }
@@ -401,6 +416,19 @@ impl Fleet {
             self.accounts.push(Account::new(name));
         }
         self.account_mut(name).expect("account was just ensured")
+    }
+
+    /// The fleet without its idle accounts: what rotation reads and seats.
+    pub fn without_idle(&self) -> Self {
+        Self {
+            accounts: self
+                .accounts
+                .iter()
+                .filter(|account| !account.is_idle())
+                .cloned()
+                .collect(),
+            ..self.clone()
+        }
     }
 
     pub fn remove_account(&mut self, name: &str) -> bool {
@@ -568,6 +596,8 @@ impl Fleet {
                     "login_error",
                     record.login_error.as_deref().map(value),
                 );
+                set_opt(table, "idle", record.idle.as_deref().map(value));
+                set_opt(table, "idle_since", record.idle_since.map(value));
             },
         );
         sync_tables(
@@ -739,6 +769,11 @@ struct Record {
     scopes: Option<Vec<String>>,
     #[serde(default)]
     login_error: Option<String>,
+    /// The reason an account is idle; present only while it is.
+    #[serde(default)]
+    idle: Option<String>,
+    #[serde(default)]
+    idle_since: Option<i64>,
 }
 
 impl From<Record> for Account {
@@ -759,6 +794,10 @@ impl From<Record> for Account {
                 scopes: record.scopes.unwrap_or_default(),
                 error: record.login_error,
             }),
+            idle: record.idle.map(|reason| Idle {
+                reason,
+                since: record.idle_since.unwrap_or(0),
+            }),
         }
     }
 }
@@ -777,6 +816,8 @@ impl From<Account> for Record {
             refresh_expires_at: login.refresh_expires_at,
             scopes: (!login.scopes.is_empty()).then_some(login.scopes),
             login_error: login.error,
+            idle: account.idle.as_ref().map(|idle| idle.reason.clone()),
+            idle_since: account.idle.map(|idle| idle.since),
         }
     }
 }
@@ -1273,6 +1314,13 @@ mod tests {
     fn render_round_trips_every_table() {
         let mut fleet = Fleet::default();
         fleet.accounts.push(login_account("acct", HOUR_MS));
+        fleet.accounts.push(crate::account::Account {
+            idle: Some(Idle {
+                reason: "org disallows OAuth".into(),
+                since: 7,
+            }),
+            ..login_account("unpaid", HOUR_MS)
+        });
         fleet.services.push(crate::providers::ServiceAccount {
             refresh_token: Some("1//refresh".into()),
             access_token: Some("ya29.access".into()),

@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, bail};
 
 use super::now;
-use crate::account::{Account, Fleet};
+use crate::account::{Account, Fleet, Idle};
 use crate::anthropic::profile::{Cache, Endpoint, ReadPolicy};
 use crate::anthropic::{Client, oauth, resets};
 use crate::claims::{Journal, Pending};
@@ -47,6 +47,34 @@ pub fn remove(name: &str) -> Result<()> {
     }
     if !fleet.accounts.is_empty() {
         daemon::reconcile_after_login()?;
+    }
+    Ok(())
+}
+
+/// Set `name` aside with `reason`: nothing is sent for it until [`wake`].
+pub fn idle(name: &str, reason: String, now: i64) -> Result<()> {
+    Fleet::update(|fleet| {
+        let account = fleet
+            .account_mut(name)
+            .with_context(|| format!("no configured account named {name}"))?;
+        if account.idle.is_none() {
+            account.idle = Some(Idle { reason, since: now });
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// Put `name` back in rotation.
+pub fn wake(name: &str) -> Result<()> {
+    let (_, was_idle) = Fleet::update(|fleet| {
+        let account = fleet
+            .account_mut(name)
+            .with_context(|| format!("no configured account named {name}"))?;
+        Ok(account.idle.take().is_some())
+    })?;
+    if !was_idle {
+        bail!("{name} is not idle");
     }
     Ok(())
 }
@@ -164,7 +192,7 @@ pub async fn reset_offers(fleet: &Fleet, named: bool) -> Vec<ResetListing> {
     let cache = Cache::default();
     let journal = Journal::default();
     let mut listings = Vec::new();
-    for account in &fleet.accounts {
+    for account in fleet.accounts.iter().filter(|account| !account.is_idle()) {
         let status = match account.profile_token(at * 1000) {
             None => None,
             Some(_) => {
@@ -245,6 +273,12 @@ pub async fn reset_plan(
     let account = fleet
         .account(name)
         .with_context(|| format!("no configured account named {name}"))?;
+    if let Some(idle) = &account.idle {
+        bail!(
+            "{name} is idle ({}); `tokeman claude wake {name}` to use it again",
+            idle.reason
+        );
+    }
     let at = now();
     let pending = Journal::default().pending(Service::Claude, name)?;
     if let Some(ref pending) = pending {

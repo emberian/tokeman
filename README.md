@@ -127,9 +127,18 @@ tokeman claude refresh [<name>]          # renew grants now (the service does th
 tokeman claude list                      # read every account now
 tokeman claude best                      # the accounts ranked as the rotation would land
 tokeman claude use <name>                # make an account the default now
+tokeman claude idle <name> [--reason r]  # set an account aside: nothing is sent for it
+tokeman claude wake <name>               # put an idle account back in rotation
 tokeman claude reset [<name>]            # choose a usage-limit reset, review, then confirm
 tokeman claude launch [--auto] [-- claude args]   # pick the default, then start claude
 ```
+
+An account whose organization stops allowing OAuth (its subscription is not
+being paid) is idled by itself the first time tokeman sees that answer:
+from then on it is not probed, its usage is not read, its login is not
+renewed, it is never seated and the reset picker leaves it out, until
+`tokeman claude wake <name>`. `tokeman list` shows it as idle with the
+reason.
 
 Each login round prints a claude.com URL. Sign in as that account, entering
 any verification code in the browser. Approve access, then paste the authorization

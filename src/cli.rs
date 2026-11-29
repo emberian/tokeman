@@ -208,6 +208,18 @@ pub enum ClaudeAction {
     },
     /// Make this account the default now
     Use { name: String },
+    /// Set an account aside: nothing is sent for it and it is never seated
+    ///
+    /// tokeman idles an account by itself when its organization stops
+    /// allowing OAuth (the subscription is not paid for).
+    Idle {
+        name: String,
+        /// Why, shown wherever the account is listed
+        #[arg(long, default_value = "idled by hand")]
+        reason: String,
+    },
+    /// Put an idle account back in rotation; the next cycle reads it
+    Wake { name: String },
     /// Probe every account and rank them as the rotation would land
     Best,
     /// Make the best account the default, then start claude

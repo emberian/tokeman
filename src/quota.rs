@@ -740,6 +740,20 @@ impl ReadError {
         }
     }
 
+    /// The organization does not serve OAuth: the subscription is not being
+    /// paid. No credential the account can offer changes that answer.
+    pub fn is_org_disallowed(&self) -> bool {
+        match self {
+            Self::Http { status: 403, body } => {
+                body.contains("oauth_not_allowed_for_organization")
+                    || body
+                        .to_ascii_lowercase()
+                        .contains("not allowed for this organization")
+            }
+            _ => false,
+        }
+    }
+
     /// The API rejected the token: a refresh may help.
     pub fn is_unauthorized(&self) -> bool {
         matches!(self, Self::Http { status: 401, .. })
@@ -759,7 +773,7 @@ impl ReadError {
                     Some("revoked")
                 } else if lower.contains("has expired") {
                     Some("expired")
-                } else if lower.contains("not allowed for this organization") {
+                } else if self.is_org_disallowed() {
                     Some("org disallows OAuth")
                 } else if lower.contains("overloaded") {
                     Some("overloaded")
@@ -1563,6 +1577,15 @@ mod tests {
             .reason(),
             "network"
         );
+        assert!(
+            http(
+                403,
+                r#"{"error":{"type":"permission_error","message":"OAuth authentication is currently not allowed for this organization.","details":{"error_code":"oauth_not_allowed_for_organization"}}}"#
+            )
+            .is_org_disallowed()
+        );
+        assert!(!http(403, "permission_error").is_org_disallowed());
+        assert!(!http(401, "not allowed for this organization").is_org_disallowed());
         assert!(http(401, "").is_unauthorized() && http(401, "").is_definitive());
         assert!(http(403, "").is_definitive() && !http(403, "").is_unauthorized());
         let edge = ReadError::Edge {

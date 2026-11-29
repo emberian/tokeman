@@ -392,6 +392,17 @@ impl Cache {
                     ERROR_RETRY_SECS
                 };
                 self.save(&file)?;
+                let scope =
+                    if failure.rate_limited && file.backoff.accounts.len() >= FLEET_429_ACCOUNTS {
+                        " for every account"
+                    } else {
+                        ""
+                    };
+                crate::daemon::log::log(&format!(
+                    "usage read for {account} failed (pid {}): {}; backing off{scope} for {delay}s",
+                    std::process::id(),
+                    one_line(&failure.message, 300)
+                ));
                 match file.answer(account, endpoint) {
                     Some((at, body)) if !fresh => Ok((at, body.clone())),
                     _ => bail!("{} (backing off for {delay}s)", failure.message),

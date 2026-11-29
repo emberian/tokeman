@@ -652,7 +652,7 @@ async fn reset_reads(fleet: &Fleet, accounts: &mut [AccountCheck], at: i64) {
         fleet
             .accounts
             .iter()
-            .filter(|account| account.profile_token(at * 1000).is_some())
+            .filter(|account| !account.is_idle() && account.profile_token(at * 1000).is_some())
             .map(|account| {
                 let cache = &cache;
                 async move {

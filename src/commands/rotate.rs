@@ -34,8 +34,10 @@ pub async fn status(fleet: &Fleet) -> Result<Overview> {
     fleet.policy.validate()?;
     let _lock = RotationLock::acquire()?;
     let reloaded = Fleet::load().ok();
-    let fleet = reloaded.as_ref().unwrap_or(fleet);
-    fleet.policy.validate()?;
+    let configured = reloaded.as_ref().unwrap_or(fleet);
+    configured.policy.validate()?;
+    let active = configured.without_idle();
+    let fleet = &active;
     let settings = claude_settings::load()?;
     let target_model = claude_settings::target_model(&settings).map(str::to_owned);
     let model = target_model.as_deref().map(ModelKey::new);
@@ -75,7 +77,7 @@ pub async fn status(fleet: &Fleet) -> Result<Overview> {
         }
     };
     let at = now as i64;
-    let mut facts = Facts::on_disk(fleet, at).with_fresh(readings);
+    let mut facts = Facts::on_disk(configured, at).with_fresh(readings);
     facts.mode = mode;
     facts.probe_interval_secs = None;
     facts.coverage = Some(format!(
@@ -91,7 +93,7 @@ pub async fn status(fleet: &Fleet) -> Result<Overview> {
     ));
     facts.live_sessions = live_sessions;
     Ok(Overview::build(
-        fleet,
+        configured,
         facts,
         Some(crate::quota::Service::Claude),
         at,

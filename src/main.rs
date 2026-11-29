@@ -161,6 +161,14 @@ async fn claude_command(action: ClaudeAction) -> Result<()> {
             claude::use_account(&Fleet::load()?, &name)?;
             text::print_claude_use(&name);
         }
+        ClaudeAction::Idle { name, reason } => {
+            claude::idle(&name, reason, chrono::Utc::now().timestamp())?;
+            text::print_account_change("Idled", &name);
+        }
+        ClaudeAction::Wake { name } => {
+            claude::wake(&name)?;
+            text::print_account_change("Woke", &name);
+        }
         ClaudeAction::Best => best(Service::Claude, None).await?,
         ClaudeAction::Launch { auto, args } => {
             tokeman::launch::run(Fleet::load()?, auto, args).await?
@@ -187,8 +195,13 @@ async fn claude_command(action: ClaudeAction) -> Result<()> {
                 Some(name) if !list && !pick => (name, grant, session),
                 name => {
                     if let Some(name) = &name {
-                        if fleet.account(name).is_none() {
-                            bail!("no configured account named {name}");
+                        match fleet.account(name) {
+                            None => bail!("no configured account named {name}"),
+                            Some(account) if let Some(idle) = &account.idle => bail!(
+                                "{name} is idle ({}); `tokeman claude wake {name}` to use it again",
+                                idle.reason
+                            ),
+                            Some(_) => {}
                         }
                         fleet.accounts.retain(|account| &account.name == name);
                     }

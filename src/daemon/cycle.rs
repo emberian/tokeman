@@ -8,7 +8,7 @@ use super::cadence::Cadence;
 use super::lock::{RotationLock, is_paused};
 use super::log::log;
 use super::now_epoch;
-use crate::account::Fleet;
+use crate::account::{Account, Fleet, Idle};
 use crate::anthropic::Client;
 use crate::anthropic::probe::{self, PROBE_MODEL, PROBE_TIMEOUT};
 use crate::claude::{keychain, settings as claude_settings};
@@ -91,10 +91,7 @@ pub(crate) async fn probe_fleet(
     sample: bool,
     store: bool,
 ) -> Vec<Reading> {
-    let (due, parked): (Vec<_>, Vec<_>) = fleet
-        .accounts
-        .iter()
-        .partition(|account| force || !cadence.is_parked(account, now));
+    let (due, parked) = askable(fleet, cadence, now, force);
     let sample_with = sample.then(|| probe::sample_model(model)).flatten();
     let to_sample: Vec<_> = match sample_with {
         Some(_) => due
@@ -185,6 +182,62 @@ pub(crate) async fn probe_fleet(
     readings
 }
 
+/// The accounts a cycle asks, and the parked ones whose refusal it restates.
+/// Idle accounts are in neither.
+fn askable<'a>(
+    fleet: &'a Fleet,
+    cadence: &Cadence,
+    now: f64,
+    force: bool,
+) -> (Vec<&'a Account>, Vec<&'a Account>) {
+    fleet
+        .accounts
+        .iter()
+        .filter(|account| !account.is_idle())
+        .partition(|account| force || !cadence.is_parked(account, now))
+}
+
+/// The accounts whose organization refused OAuth in `readings`, with the reason.
+fn disallowed(readings: &[Reading]) -> Vec<(String, String)> {
+    readings
+        .iter()
+        .filter_map(|reading| {
+            let error = reading
+                .error
+                .as_ref()
+                .filter(|error| error.is_org_disallowed())?;
+            Some((reading.account.clone(), error.reason()))
+        })
+        .collect()
+}
+
+/// Idle every account whose organization refused OAuth in `readings`, and
+/// take their readings out: an account that is not paid for is not part of
+/// this cycle's decision. Returns the accounts idled.
+pub(crate) fn idle_disallowed(readings: &mut Vec<Reading>, now: i64) -> Result<Vec<String>> {
+    let disallowed = disallowed(readings);
+    if disallowed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (_, idled) = Fleet::update(|fleet| {
+        let mut idled = Vec::new();
+        for (name, reason) in &disallowed {
+            if let Some(account) = fleet.account_mut(name)
+                && account.idle.is_none()
+            {
+                account.idle = Some(Idle {
+                    reason: reason.clone(),
+                    since: now,
+                });
+                idled.push(name.clone());
+            }
+        }
+        Ok(idled)
+    })?;
+    readings.retain(|reading| !disallowed.iter().any(|(name, _)| *name == reading.account));
+    Ok(idled)
+}
+
 /// What a sample's headers carried that no parser knows belongs to the
 /// account's read: the sample itself is kept only as its model window.
 fn fold_sample_drift(readings: &mut [Reading], samples: Vec<Reading>) {
@@ -266,12 +319,18 @@ pub async fn run(fleet: &Fleet, options: Options) -> Result<Outcome> {
     } else {
         None
     };
-    let fleet = reloaded.as_ref().unwrap_or(fleet);
-    fleet.policy.validate()?;
-    if fleet.accounts.is_empty() {
+    let configured = reloaded.as_ref().unwrap_or(fleet);
+    configured.policy.validate()?;
+    if configured.accounts.is_empty() {
         bail!(
             "No accounts configured. Use `tokeman claude login <name>` or `tokeman claude add <name> <key>` to add one."
         );
+    }
+    // Idle accounts are not asked, counted or seated.
+    let active = configured.without_idle();
+    let fleet = &active;
+    if fleet.accounts.is_empty() {
+        bail!("Every account is idle. `tokeman claude wake <name>` puts one back in rotation.");
     }
     let mut cadence = Cadence::load();
     cadence.retain(&fleet.accounts);
@@ -386,6 +445,14 @@ pub async fn run(fleet: &Fleet, options: Options) -> Result<Outcome> {
     if let Some(ref limits) = dry_run_limits {
         observe::apply_limits(&mut readings, limits);
     }
+    if !options.dry_run {
+        for account in idle_disallowed(&mut readings, now as i64)? {
+            log(&format!(
+                "{account}: its organization does not allow OAuth (not paid for); idled, nothing more is sent for it until `tokeman claude wake {account}`"
+            ));
+            cadence.backoff.remove(&account);
+        }
+    }
     let mut backoff = cadence.clone();
     let asked = readings
         .iter()
@@ -408,7 +475,15 @@ pub async fn run(fleet: &Fleet, options: Options) -> Result<Outcome> {
         cadence.backoff = backoff.backoff;
     }
 
-    let expected = fleet.accounts.len();
+    let expected = fleet
+        .accounts
+        .iter()
+        .filter(|account| {
+            readings
+                .iter()
+                .any(|reading| reading.account == account.name)
+        })
+        .count();
     let complete = policy::complete(&readings, expected);
     let mode = policy::safe_mode_for(
         &readings,
@@ -588,7 +663,75 @@ pub async fn run(fleet: &Fleet, options: Options) -> Result<Outcome> {
 mod tests {
     use super::*;
     use crate::quota::{ReadError, Service, SessionLimit, Source};
-    use crate::testing::{model_limit, reading, refused};
+    use crate::testing::{FAR_FUTURE_MS, login_account, model_limit, reading, refused};
+
+    const UNPAID: &str = r#"{"type":"error","error":{"type":"permission_error","message":"OAuth authentication is currently not allowed for this organization.","details":{"error_code":"oauth_not_allowed_for_organization"}}}"#;
+
+    fn idle(name: &str) -> Account {
+        Account {
+            idle: Some(Idle {
+                reason: "403 org disallows OAuth".into(),
+                since: 1,
+            }),
+            ..login_account(name, FAR_FUTURE_MS)
+        }
+    }
+
+    #[test]
+    fn an_idle_account_is_neither_asked_nor_restated() {
+        let mut fleet = Fleet::default();
+        fleet.accounts = vec![
+            login_account("paid", FAR_FUTURE_MS),
+            idle("unpaid"),
+            login_account("refused", FAR_FUTURE_MS),
+        ];
+        let mut cadence = Cadence::default();
+        cadence.record_refusals(&fleet.accounts, [&refused("refused")], 100.0);
+        let names = |accounts: Vec<&Account>| -> Vec<String> {
+            accounts.into_iter().map(|a| a.name.clone()).collect()
+        };
+        let (due, parked) = askable(&fleet, &cadence, 101.0, false);
+        assert_eq!(names(due), ["paid"]);
+        assert_eq!(names(parked), ["refused"]);
+        let (due, parked) = askable(&fleet, &cadence, 101.0, true);
+        assert_eq!(names(due), ["paid", "refused"], "force does not wake it");
+        assert!(parked.is_empty());
+        assert_eq!(
+            names(fleet.without_idle().accounts.iter().collect()),
+            ["paid", "refused"]
+        );
+    }
+
+    #[test]
+    fn only_an_organizations_oauth_refusal_idles_an_account() {
+        let http = |name: &str, status: u16, body: &str| {
+            Reading::failed(
+                Service::Claude,
+                name,
+                0,
+                ReadError::Http {
+                    status,
+                    body: body.into(),
+                },
+            )
+        };
+        let readings = [
+            http("unpaid", 403, UNPAID),
+            http("forbidden", 403, "permission_error"),
+            // A parked account's restated refusal quotes the old body under 401.
+            http(
+                "parked",
+                401,
+                &format!("authentication previously refused: {UNPAID}"),
+            ),
+            refused("revoked"),
+            reading("fine", 0.1, 0.1),
+        ];
+        assert_eq!(
+            disallowed(&readings),
+            [("unpaid".to_string(), "403 org disallows OAuth".to_string())]
+        );
+    }
 
     #[test]
     fn a_reading_is_described_by_what_is_left_on_each_limit_that_counts() {

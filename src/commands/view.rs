@@ -32,19 +32,32 @@ pub const ANY_ROOM: Floors = Floors {
 pub async fn probe(fleet: &Fleet, only: Option<Service>) -> Vec<Reading> {
     let wants = |service: Service| only.is_none_or(|only| only == service);
     let at = now();
+    let active = fleet.without_idle();
     let claude = async {
-        if !wants(Service::Claude) || fleet.accounts.is_empty() {
+        if !wants(Service::Claude) || active.accounts.is_empty() {
             return Vec::new();
         }
         let mut readings = anthropic::probe::probe_all(
             anthropic::Client::shared(),
-            fleet.accounts.iter(),
+            active.accounts.iter(),
             anthropic::probe::PROBE_MODEL,
             anthropic::probe::PROBE_TIMEOUT,
             at,
         )
         .await;
-        let _ = crate::observe::scan_transcripts(&fleet.accounts);
+        match crate::daemon::cycle::idle_disallowed(&mut readings, at) {
+            Ok(idled) => {
+                for account in idled {
+                    crate::daemon::log::log(&format!(
+                        "{account}: its organization does not allow OAuth (not paid for); idled, nothing more is sent for it until `tokeman claude wake {account}`"
+                    ));
+                }
+            }
+            Err(error) => {
+                crate::daemon::log::log(&format!("ERROR could not idle accounts: {error:#}"))
+            }
+        }
+        let _ = crate::observe::scan_transcripts(&active.accounts);
         crate::observe::apply(&mut readings);
         readings
     };
@@ -123,7 +136,7 @@ pub async fn shown(fleet: &Fleet, readings: Vec<Reading>, only: Option<Service>)
         let model = facts.target_model.as_deref().map(ModelKey::new);
         facts.mode = policy::safe_mode_for(
             &claude,
-            fleet.accounts.len(),
+            fleet.without_idle().accounts.len(),
             &fleet.policy,
             facts.mode,
             model.as_ref(),
@@ -235,7 +248,7 @@ impl Best {
 /// `scope` explicitly names a group.
 pub async fn best(fleet: &Fleet, service: Service, scope: Option<&str>) -> Result<Best> {
     let configured = match service {
-        Service::Claude => fleet.accounts.len(),
+        Service::Claude => fleet.without_idle().accounts.len(),
         Service::Codex => fleet.codex.len(),
         other => fleet
             .services

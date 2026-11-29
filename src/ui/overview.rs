@@ -208,6 +208,8 @@ pub struct AccountView {
     pub held: bool,
     /// A Codex profile kept out of `codex best` and `codex use`.
     pub parked: bool,
+    /// Claude: why the account is idle (nothing is sent for it), while it is.
+    pub idle: Option<String>,
     /// Claude: the credential and the login's state.
     pub login: Option<LoginView>,
     /// The reading's state in a word, and the level to colour it with.
@@ -432,7 +434,19 @@ impl Overview {
             let mut view = AccountView::of(Service::Claude, &account.name, reading);
             view.held = facts.default_account.as_deref() == Some(account.name.as_str());
             view.login = Some(login_view(account, now_ms));
+            if let Some(idle) = &account.idle {
+                // Its last reading predates the idling; what it said no longer applies.
+                view.idle = Some(idle.reason.clone());
+                view.state = Some(State {
+                    word: "idle".into(),
+                    level: None,
+                });
+                view.error = None;
+                view.notes.clear();
+                view.limits.clear();
+            }
             view.viable = reading
+                .filter(|_| !account.is_idle())
                 .map(|reading| policy::viable(reading, facts.mode, &fleet.policy, model.as_ref()));
             view.notes.extend(
                 facts
@@ -554,7 +568,12 @@ impl Overview {
             resets_on_offer: facts
                 .offers
                 .into_iter()
-                .filter(|_| wants(Service::Claude))
+                .filter(|offer| {
+                    wants(Service::Claude)
+                        && fleet
+                            .account(&offer.account)
+                            .is_none_or(|account| !account.is_idle())
+                })
                 .collect(),
             default_account: facts.default_account,
             target_model: facts.target_model,
@@ -625,6 +644,7 @@ impl AccountView {
             label: None,
             held: false,
             parked: false,
+            idle: None,
             login: None,
             state: reading.and_then(|reading| {
                 let (word, level) = text::badge(reading)?;

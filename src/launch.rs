@@ -36,7 +36,7 @@ pub async fn run(fleet: Fleet, auto: bool, claude_args: Vec<String>) -> Result<(
     }
     notice(&format!(
         "{TAG} probing {} accounts and selecting the default...",
-        fleet.accounts.len()
+        fleet.without_idle().accounts.len()
     ));
     let outcome = cycle::run(&fleet, Options::default()).await?;
     notice(&format!("{TAG} {}", outcome.message));

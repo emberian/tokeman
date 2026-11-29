@@ -72,6 +72,9 @@ pub async fn refresh_now(name: Option<&str>) -> Result<Summary> {
         let Some(account) = fleet.account(target) else {
             anyhow::bail!("Account '{target}' not found");
         };
+        if account.is_idle() {
+            anyhow::bail!("Account '{target}' is idle; `tokeman claude wake {target}` first");
+        }
         if !account.is_refreshable() {
             let reason = account
                 .login
@@ -88,6 +91,21 @@ pub async fn refresh_now(name: Option<&str>) -> Result<Summary> {
     .await
 }
 
+/// Refresh `name` only when its grant is due. A launch calls this: a fresh
+/// grant takes no lock and sends nothing, and launches queued behind one
+/// that just renewed the grant see it renewed and skip, instead of each
+/// redeeming again and revoking the token the previous launch handed out.
+pub async fn refresh_if_due(name: &str) -> Result<Summary> {
+    refresh_where(&mut Backoff::default(), |account, now_ms| {
+        due_for_launch(account, name, now_ms)
+    })
+    .await
+}
+
+fn due_for_launch(account: &Account, name: &str, now_ms: i64) -> bool {
+    account.name == name && account.needs_refresh(now_ms)
+}
+
 async fn refresh_where(
     backoff: &mut Backoff,
     due: impl Fn(&Account, i64) -> bool,
@@ -98,7 +116,9 @@ async fn refresh_where(
     let names: Vec<String> = initial
         .accounts
         .iter()
-        .filter(|account| due(account, now_ms) && backoff.allows(&account.name, now))
+        .filter(|account| {
+            !account.is_idle() && due(account, now_ms) && backoff.allows(&account.name, now)
+        })
         .map(|account| account.name.clone())
         .collect();
     if names.is_empty() {
@@ -113,7 +133,7 @@ async fn refresh_where(
         let Some(account) = current_fleet.account(&name) else {
             continue;
         };
-        if !due(account, chrono::Utc::now().timestamp_millis()) {
+        if account.is_idle() || !due(account, chrono::Utc::now().timestamp_millis()) {
             continue;
         }
         let Some(login) = account.login.as_ref() else {
@@ -235,7 +255,26 @@ pub fn reoffer_default(fleet: &Fleet) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::Backoff;
+    use super::{Backoff, due_for_launch};
+    use crate::testing::{HOUR_MS, login_account};
+
+    #[test]
+    fn a_launch_renews_only_its_own_grant_and_only_when_due() {
+        let now = 100 * HOUR_MS;
+        let fresh = login_account("a", now + 7 * HOUR_MS);
+        assert!(
+            !due_for_launch(&fresh, "a", now),
+            "a grant hours from expiry is used as is"
+        );
+        let expiring = login_account("a", now + 10 * 60 * 1000);
+        assert!(due_for_launch(&expiring, "a", now));
+        assert!(
+            !due_for_launch(&expiring, "b", now),
+            "another account's launch leaves it alone"
+        );
+        let expired = login_account("a", now - 1);
+        assert!(due_for_launch(&expired, "a", now));
+    }
 
     #[test]
     fn transient_refresh_failures_back_off_a_minute_then_double_to_ten() {

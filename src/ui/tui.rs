@@ -594,6 +594,9 @@ fn card_lines(account: &AccountView, selected: bool, aged_at: Option<i64>) -> Ve
     if account.parked {
         name.push(Span::styled("  parked", dim));
     }
+    if let Some(reason) = &account.idle {
+        name.push(Span::styled(format!("  {reason}"), dim));
+    }
     if account.service == Service::Claude && account.viable == Some(false) {
         name.push(Span::styled(
             "  below floor",

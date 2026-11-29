@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use tokio::task::JoinHandle;
 
 use self::lock::{RotationLock, is_paused};
@@ -106,6 +106,8 @@ async fn shutdown_signal() -> &'static str {
 /// Read Claude accounts without touching credentials, Keychain or cycle state,
 /// so stored views stay fresh while rotation is paused.
 async fn poll_claude_read_only(fleet: &Fleet) {
+    let active = fleet.without_idle();
+    let fleet = &active;
     if fleet.accounts.is_empty() {
         return;
     }
@@ -353,6 +355,12 @@ pub fn activate(fleet: &Fleet, name: &str) -> Result<()> {
     let account = active_fleet
         .account(name)
         .with_context(|| format!("account '{name}' is not configured"))?;
+    if let Some(idle) = &account.idle {
+        bail!(
+            "{name} is idle ({}); `tokeman claude wake {name}` to use it again",
+            idle.reason
+        );
+    }
     if keychain::suppress(false)? {
         log("suppressed short-lived /login Keychain auth before explicit activation");
     }

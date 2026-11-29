@@ -157,7 +157,29 @@ pub fn prepare_in(
 
 /// Refresh `name` if due, prepare its isolated config home, and return the [`Launch`].
 pub async fn prepare(name: &str, extra_args: Vec<String>) -> Result<Launch> {
-    let _ = daemon::refresh::refresh_now(Some(name)).await;
+    if let Some(idle) = Fleet::load()?
+        .account(name)
+        .and_then(|account| account.idle.clone())
+    {
+        anyhow::bail!(
+            "{name} is idle ({}); `tokeman claude wake {name}` to use it again",
+            idle.reason
+        );
+    }
+    // The stored grant may still be good, so a failed renewal is reported
+    // and the launch goes ahead on it.
+    match daemon::refresh::refresh_if_due(name).await {
+        Ok(summary) => {
+            for (account, reason) in summary
+                .permanent_failures
+                .iter()
+                .chain(&summary.transient_failures)
+            {
+                crate::notice::notice(&format!("could not renew {account}'s login: {reason}"));
+            }
+        }
+        Err(error) => crate::notice::notice(&format!("could not renew {name}'s login: {error:#}")),
+    }
     let fleet = Fleet::load()?;
     let account = fleet
         .account(name)

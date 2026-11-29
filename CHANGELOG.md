@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Idle accounts, and fewer requests
+
+- An account whose organization answers `oauth_not_allowed_for_organization`
+  is idled: nothing more is sent for it (no probe, usage read or grant
+  renewal), it is never seated, and the reset picker leaves it out. Before,
+  such an account was rechecked every 30 minutes forever with a probe and up
+  to two usage reads, and its 429s counted toward the fleet-wide usage
+  backoff that then held the reset picker for every account.
+  `tokeman claude idle <name>` sets one aside by hand; `tokeman claude wake
+  <name>` puts it back.
+- `tokeman claude run <name>` renews the account's grant only when it is
+  due. It renewed it on every launch, under the rotation lock, so
+  simultaneous launches queued behind each other and each revoked the token
+  the previous one had just handed out.
+- A failed usage-endpoint read is logged with its status and the backoff it
+  set.
+
 ### Devin and Grok Build
 
 - Two more services are read beside GLM and Kimi: `tokeman devin` and
