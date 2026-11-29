@@ -23,6 +23,24 @@ impl RotationLock {
     }
 }
 
+/// Held while refresh tokens are redeemed. A refresh token is single-use, so
+/// two redeemers must not race for one; holding the rotation lock for the
+/// round trip instead would queue every launch and switch behind it.
+pub struct RefreshLock {
+    _lock: FileLock,
+}
+
+impl RefreshLock {
+    pub fn acquire() -> Result<Self> {
+        Ok(Self {
+            _lock: FileLock::acquire_announced(
+                &paths::refresh_lock(),
+                "the refresh lock (another tokeman is renewing a login)",
+            )?,
+        })
+    }
+}
+
 /// The daemon's lifetime lock. A surface's liveness check holds the file
 /// shared for an instant, so taking it retries briefly before concluding
 /// that another daemon is running.

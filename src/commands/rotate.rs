@@ -8,7 +8,6 @@ use crate::account::Fleet;
 use crate::anthropic::probe;
 use crate::claude::{sessions, settings as claude_settings};
 use crate::daemon::cadence::Cadence;
-use crate::daemon::lock::RotationLock;
 use crate::daemon::{self, cycle};
 use crate::observe::{self, Family, LimitWindow};
 use crate::policy::{self, Mode};
@@ -32,7 +31,6 @@ pub async fn daemon() -> Result<()> {
 /// decided or installed.
 pub async fn status(fleet: &Fleet) -> Result<Overview> {
     fleet.policy.validate()?;
-    let _lock = RotationLock::acquire()?;
     let reloaded = Fleet::load().ok();
     let configured = reloaded.as_ref().unwrap_or(fleet);
     configured.policy.validate()?;

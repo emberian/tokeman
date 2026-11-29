@@ -304,6 +304,19 @@ pub fn describe(reading: Option<&Reading>, model: Option<&ModelKey>) -> String {
     text
 }
 
+/// Record that a scheduled probe is under way, so a restart mid-probe does
+/// not start another at once.
+fn reserve_probe(started: f64) -> Result<()> {
+    let _lock = RotationLock::acquire()?;
+    let mut cadence = Cadence::load();
+    cadence.last_probe_epoch = started;
+    cadence.save()
+}
+
+/// One cycle in two phases. The probe runs without the rotation lock: it is
+/// seconds of network, and every launch and command that changes Claude's
+/// settings would queue behind it. Only the decision and its writes hold the
+/// lock, against a fresh read of the accounts, settings and cadence.
 pub async fn run(fleet: &Fleet, options: Options) -> Result<Outcome> {
     fleet.policy.validate()?;
     if fleet.accounts.is_empty() {
@@ -311,27 +324,27 @@ pub async fn run(fleet: &Fleet, options: Options) -> Result<Outcome> {
             "No accounts configured. Use `tokeman claude login <name>` or `tokeman claude add <name> <key>` to add one."
         );
     }
-    let _lock = (!options.dry_run).then(RotationLock::acquire).transpose()?;
-    // Reload under RotationLock when the account file is on disk so a token
-    // refreshed while waiting on the lock is never missed.
-    let reloaded = if !options.dry_run && crate::paths::accounts_file().exists() {
-        Fleet::load().ok()
-    } else {
-        None
+    let reload = |fallback: &Fleet| -> Result<Fleet> {
+        let configured = if !options.dry_run && crate::paths::accounts_file().exists() {
+            Fleet::load().unwrap_or_else(|_| fallback.clone())
+        } else {
+            fallback.clone()
+        };
+        configured.policy.validate()?;
+        if configured.accounts.is_empty() {
+            bail!(
+                "No accounts configured. Use `tokeman claude login <name>` or `tokeman claude add <name> <key>` to add one."
+            );
+        }
+        // Idle accounts are not asked, counted or seated.
+        let active = configured.without_idle();
+        if active.accounts.is_empty() {
+            bail!("Every account is idle. `tokeman claude wake <name>` puts one back in rotation.");
+        }
+        Ok(active)
     };
-    let configured = reloaded.as_ref().unwrap_or(fleet);
-    configured.policy.validate()?;
-    if configured.accounts.is_empty() {
-        bail!(
-            "No accounts configured. Use `tokeman claude login <name>` or `tokeman claude add <name> <key>` to add one."
-        );
-    }
-    // Idle accounts are not asked, counted or seated.
-    let active = configured.without_idle();
+    let active = reload(fleet)?;
     let fleet = &active;
-    if fleet.accounts.is_empty() {
-        bail!("Every account is idle. `tokeman claude wake <name>` puts one back in rotation.");
-    }
     let mut cadence = Cadence::load();
     cadence.retain(&fleet.accounts);
     let previous_mode = cadence.mode.unwrap_or(Mode::Normal);
@@ -350,9 +363,6 @@ pub async fn run(fleet: &Fleet, options: Options) -> Result<Outcome> {
             log(message);
         }
     };
-    if !options.scheduled && !options.dry_run && keychain::suppress(false)? {
-        log("suppressed short-lived /login Keychain auth before managed rotation");
-    }
     let (observed, dry_run_limits) = if options.dry_run {
         let (count, limits) = observe::scan_transcripts_dry_run(&fleet.accounts);
         (count, Some(limits))
@@ -372,17 +382,14 @@ pub async fn run(fleet: &Fleet, options: Options) -> Result<Outcome> {
             "observed {observed} Claude quota rejection(s); reevaluating default now"
         ));
     }
-    let mut settings = claude_settings::load()?;
+    let settings = claude_settings::load()?;
     let model_raw = claude_settings::target_model(&settings).map(str::to_owned);
     let model = model_raw.as_deref().map(ModelKey::new);
-    let current_value = claude_settings::configured_token(&settings).map(str::to_owned);
-    let current_name = current_value
-        .as_deref()
+    let pending_default_rejection = claude_settings::configured_token(&settings)
         .and_then(|value| fleet.account_holding(value))
-        .map(|account| account.name.clone());
-    let pending_default_rejection = current_name
-        .as_deref()
-        .is_some_and(|name| observe::has_rejection_since(name, cadence.last_probe_epoch));
+        .is_some_and(|account| {
+            observe::has_rejection_since(&account.name, cadence.last_probe_epoch)
+        });
     let started = now_epoch();
     if options.scheduled && observed == 0 && !pending_default_rejection {
         let interval = cadence
@@ -397,29 +404,8 @@ pub async fn run(fleet: &Fleet, options: Options) -> Result<Outcome> {
                 format!("next probe is not due ({interval:.0}s cadence)"),
             ));
         }
-        cadence.last_probe_epoch = started;
         if !options.dry_run {
-            cadence.save()?;
-        }
-    }
-
-    if let Some(name) = current_name.as_deref()
-        && !options.dry_run
-    {
-        let account = fleet
-            .account(name)
-            .context("the managed default left the fleet")?;
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        if let Some(kind) = claude_settings::reinstall_reason(&settings, account, now_ms) {
-            let event = claude_settings::install(&mut settings, account, now_ms, kind)?;
-            claude_settings::commit(&settings, Some(event))?;
-            if kind != EventKind::Repair {
-                log(&format!(
-                    "{}: {name} now offers {}",
-                    kind.label(),
-                    claude_settings::describe_credential(account, now_ms)
-                ));
-            }
+            reserve_probe(started)?;
         }
     }
 
@@ -475,7 +461,63 @@ pub async fn run(fleet: &Fleet, options: Options) -> Result<Outcome> {
         cadence.backoff = backoff.backoff;
     }
 
-    let expected = fleet
+    // Decide and write under the lock, against what is on disk now: a token
+    // refreshed, an account idled or the default changed by another command
+    // while this cycle was probing is never overwritten.
+    let _lock = (!options.dry_run).then(RotationLock::acquire).transpose()?;
+    if !options.dry_run && is_paused() {
+        return Ok(Outcome::held(
+            Action::Paused,
+            previous_mode,
+            None,
+            "rotation is paused",
+        ));
+    }
+    let seated = if options.dry_run {
+        active.clone()
+    } else {
+        reload(fleet)?
+    };
+    let mut cadence = if options.dry_run {
+        cadence
+    } else {
+        let mut stored = Cadence::load();
+        stored.merge_accounts(&cadence, &probed, &seated.accounts);
+        stored
+    };
+    if !options.scheduled && !options.dry_run && keychain::suppress(false)? {
+        log("suppressed short-lived /login Keychain auth before managed rotation");
+    }
+    let mut settings = claude_settings::load()?;
+    let current_value = claude_settings::configured_token(&settings).map(str::to_owned);
+    let current_name = current_value
+        .as_deref()
+        .and_then(|value| seated.account_holding(value))
+        .map(|account| account.name.clone());
+
+    if let Some(name) = current_name.as_deref()
+        && !options.dry_run
+    {
+        let account = seated
+            .account(name)
+            .context("the managed default left the fleet")?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        if let Some(kind) = claude_settings::reinstall_reason(&settings, account, now_ms) {
+            let event = claude_settings::install(&mut settings, account, now_ms, kind)?;
+            claude_settings::commit(&settings, Some(event))?;
+            if kind != EventKind::Repair {
+                log(&format!(
+                    "{}: {name} now offers {}",
+                    kind.label(),
+                    claude_settings::describe_credential(account, now_ms)
+                ));
+            }
+        }
+    }
+    // Accounts idled or removed while probing are out of the decision.
+    readings.retain(|reading| seated.account(&reading.account).is_some());
+
+    let expected = seated
         .accounts
         .iter()
         .filter(|account| {
@@ -484,6 +526,7 @@ pub async fn run(fleet: &Fleet, options: Options) -> Result<Outcome> {
                 .any(|reading| reading.account == account.name)
         })
         .count();
+    let fleet = &seated;
     let complete = policy::complete(&readings, expected);
     let mode = policy::safe_mode_for(
         &readings,
@@ -679,12 +722,14 @@ mod tests {
 
     #[test]
     fn an_idle_account_is_neither_asked_nor_restated() {
-        let mut fleet = Fleet::default();
-        fleet.accounts = vec![
-            login_account("paid", FAR_FUTURE_MS),
-            idle("unpaid"),
-            login_account("refused", FAR_FUTURE_MS),
-        ];
+        let fleet = Fleet {
+            accounts: vec![
+                login_account("paid", FAR_FUTURE_MS),
+                idle("unpaid"),
+                login_account("refused", FAR_FUTURE_MS),
+            ],
+            ..Fleet::default()
+        };
         let mut cadence = Cadence::default();
         cadence.record_refusals(&fleet.accounts, [&refused("refused")], 100.0);
         let names = |accounts: Vec<&Account>| -> Vec<String> {

@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use anyhow::Result;
 
-use super::lock::RotationLock;
+use super::lock::{RefreshLock, RotationLock};
 use super::log::log;
 use super::now_epoch;
 use crate::account::{Account, Fleet};
@@ -124,7 +124,9 @@ async fn refresh_where(
     if names.is_empty() {
         return Ok(Summary::default());
     }
-    let _lock = RotationLock::acquire()?;
+    // Redemption is serialized on its own lock; the rotation lock is taken
+    // only for the history append and the settings re-offer below.
+    let _lock = RefreshLock::acquire()?;
     let mut summary = Summary::default();
     for name in names {
         let current_fleet = Fleet::load()?;
@@ -166,11 +168,13 @@ async fn refresh_where(
                 if let Some(replaced) = replaced {
                     summary.renewed += 1;
                     if let Some(old) = replaced
-                        && let Err(error) = history::append(&Event::revoke(
-                            chrono::Utc::now().timestamp(),
-                            &name,
-                            &old,
-                        ))
+                        && let Err(error) = RotationLock::acquire().and_then(|_rotation| {
+                            history::append(&Event::revoke(
+                                chrono::Utc::now().timestamp(),
+                                &name,
+                                &old,
+                            ))
+                        })
                     {
                         log(&format!(
                             "ERROR could not record credential history: {error:#}"
@@ -224,6 +228,7 @@ async fn refresh_where(
         }
     }
     if summary.changed() > 0 {
+        let _rotation = RotationLock::acquire()?;
         reoffer_default(&Fleet::load()?)?;
     }
     Ok(summary)

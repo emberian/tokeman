@@ -205,6 +205,24 @@ impl Cadence {
         newly_unanswered
     }
 
+    /// Fold what a cycle learned about the accounts it `asked` (their refusal
+    /// backoff and target-model sample) into this copy, read under the
+    /// rotation lock, and forget accounts no longer `active`. The cycle probed
+    /// without the lock, so another may have written since: entries for
+    /// accounts this one did not ask are theirs and stay.
+    pub fn merge_accounts(&mut self, cycle: &Cadence, asked: &[String], active: &[Account]) {
+        for name in asked {
+            match cycle.backoff.get(name) {
+                Some(entry) => self.backoff.insert(name.clone(), entry.clone()),
+                None => self.backoff.remove(name),
+            };
+            if let Some(sample) = cycle.samples.get(name) {
+                self.samples.insert(name.clone(), sample.clone());
+            }
+        }
+        self.retain(active);
+    }
+
     /// Carry each account's last sampled Fable window into a reading that
     /// has none, until that window resets.
     pub fn apply_samples(&self, readings: &mut [Reading], now: f64) {
@@ -246,6 +264,49 @@ mod tests {
 
     fn fine(name: &str) -> Reading {
         crate::testing::reading(name, 0.1, 0.1)
+    }
+
+    #[test]
+    fn a_cycle_merges_only_the_accounts_it_asked_into_what_is_on_disk() {
+        let (a, b, c) = (account("a"), account("b"), account("c"));
+        // On disk: a refused, b refused, c sampled. Written by another cycle
+        // while this one probed without the lock.
+        let mut stored = Cadence::default();
+        stored.record_refusals(
+            &[a.clone(), b.clone()],
+            [&refused("a"), &refused("b")],
+            100.0,
+        );
+        stored.record_samples([&fine("c")], 100.0);
+        stored.mode = Some(Mode::Sip);
+        // This cycle asked a (which answered) and c (which was refused).
+        let mut cycle = Cadence::default();
+        cycle.record_refusals(&[a.clone(), c.clone()], [&fine("a"), &refused("c")], 200.0);
+        cycle.record_samples([&fine("a")], 200.0);
+
+        let asked = ["a".to_string(), "c".to_string()];
+        stored.merge_accounts(&cycle, &asked, &[a.clone(), c.clone()]);
+        assert!(!stored.backoff.contains_key("a"), "a answered this cycle");
+        assert!(stored.backoff.contains_key("c"), "c was refused this cycle");
+        assert_eq!(stored.samples["a"].sampled_at, 200.0);
+        assert_eq!(stored.samples["c"].sampled_at, 100.0, "c was not sampled");
+        assert!(
+            !stored.backoff.contains_key("b"),
+            "b is no longer an active account (idled or removed)"
+        );
+        assert_eq!(
+            stored.mode,
+            Some(Mode::Sip),
+            "the mode is the caller's to set"
+        );
+
+        let mut stored = Cadence::default();
+        stored.record_refusals(std::slice::from_ref(&b), [&refused("b")], 100.0);
+        stored.merge_accounts(&cycle, &asked, &[a, b, c]);
+        assert!(
+            stored.backoff.contains_key("b"),
+            "another cycle's entry for an account this one did not ask stays"
+        );
     }
 
     #[test]

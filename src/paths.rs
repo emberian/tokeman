@@ -135,6 +135,11 @@ pub fn rotation_lock() -> PathBuf {
     config_dir().join("claude-rotate.lock")
 }
 
+/// Serializes redeeming Claude refresh tokens, which are single-use.
+pub fn refresh_lock() -> PathBuf {
+    config_dir().join("claude-refresh.lock")
+}
+
 /// Present while rotation is paused.
 pub fn pause_marker() -> PathBuf {
     config_dir().join("claude-rotate.paused")
