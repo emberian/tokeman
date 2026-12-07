@@ -397,32 +397,14 @@ pub async fn agy_use(
     Ok(report)
 }
 
-/// Get agy ready to run as `name` beside the normal login: plain `agy` when
-/// the slot already holds that account, otherwise on the account's own home
-/// with a token file from tokeman's grant. The caller execs it.
+/// Get agy ready to run as `name` beside the normal login, on the account's
+/// own home with a token file from tokeman's grant. The caller execs it.
 pub async fn agy_run(fleet: &Fleet, name: &str, args: Vec<String>) -> Result<run::Launch> {
     let account = fleet
         .service_account(name)
         .filter(|account| account.service == Service::Antigravity)
         .ok_or_else(|| anyhow::anyhow!("no Antigravity account named '{name}'"))?;
-    let over_ssh = std::env::var_os("SSH_TTY").is_some()
-        || std::env::var_os("SSH_CLIENT").is_some()
-        || std::env::var_os("SSH_CONNECTION").is_some();
-    let seated = if over_ssh {
-        false
-    } else {
-        // Shells out to `security` with its own bound; an unreadable slot is
-        // "not this account", which takes the home of its own.
-        let held = account.clone();
-        tokio::task::spawn_blocking(move || {
-            seat::slot()
-                .ok()
-                .flatten()
-                .is_some_and(|slot| slot.holds(&held))
-        })
-        .await?
-    };
-    run::prepare(providers::client(), account, seated, args).await
+    run::prepare(providers::client(), account, args).await
 }
 
 /// The agy sessions `tokeman agy run` started that are still running.

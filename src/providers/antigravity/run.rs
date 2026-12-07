@@ -78,20 +78,13 @@ pub fn home_name(account: &str) -> String {
         .to_owned()
 }
 
-/// How the session signs in.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Login {
-    /// The account is the one the slot holds: plain `agy`.
-    Normal,
-    /// Its own token file in this per-account home.
-    Own { home: PathBuf },
-}
-
-/// An `agy` ready to start.
+/// An `agy` ready to start on `account`'s own home. Every run of one
+/// account uses that home, whichever account the shared login holds, so the
+/// conversations it starts are always found again by the next run.
 #[derive(Debug)]
 pub struct Launch {
     pub account: String,
-    pub login: Login,
+    pub home: PathBuf,
     program: OsString,
     args: Vec<String>,
     env: Vec<(&'static str, OsString)>,
@@ -174,12 +167,10 @@ impl Place {
     }
 }
 
-/// Get `agy` ready to run as `account` with `args`. `seated` says the slot
-/// already holds it, which needs nothing but plain `agy`.
+/// Get `agy` ready to run as `account` with `args`, on the account's own home.
 pub async fn prepare(
     client: &Client,
     account: &ServiceAccount,
-    seated: bool,
     args: Vec<String>,
 ) -> Result<Launch> {
     if !cfg!(target_os = "macos") {
@@ -187,14 +178,13 @@ pub async fn prepare(
             "`tokeman agy run` is macOS-only: elsewhere a HOME of its own does not keep agy away from the shared login"
         );
     }
-    prepare_at(client, &Place::live()?, account, seated, args).await
+    prepare_at(client, &Place::live()?, account, args).await
 }
 
 async fn prepare_at(
     client: &Client,
     place: &Place,
     account: &ServiceAccount,
-    seated: bool,
     args: Vec<String>,
 ) -> Result<Launch> {
     if account.service != Service::Antigravity {
@@ -204,14 +194,13 @@ async fn prepare_at(
             account.service.label()
         );
     }
-    if seated {
-        return Ok(Launch {
-            account: account.name.clone(),
-            login: Login::Normal,
-            program: place.agy.clone(),
-            args,
-            env: Vec::new(),
-        });
+    let name = home_name(&account.name);
+    if name.is_empty() {
+        bail!("'{}' cannot name a directory", account.name);
+    }
+    let home = place.homes.join(name);
+    if let Some(id) = conversation_arg(&args) {
+        check_conversation(place, &home, &account.name, id)?;
     }
     let refresh_token = account
         .refresh_token
@@ -223,11 +212,6 @@ async fn prepare_at(
                 account.name
             )
         })?;
-    let name = home_name(&account.name);
-    if name.is_empty() {
-        bail!("'{}' cannot name a directory", account.name);
-    }
-    let home = place.homes.join(name);
     let token_file = home.join(TOKEN_FILE);
     // A file on this grant is kept: agy refreshes its access token itself.
     let current = read_if_present(&token_file)?
@@ -254,7 +238,7 @@ async fn prepare_at(
         .unwrap_or_else(|| OsString::from("/dev/tty"));
     Ok(Launch {
         account: account.name.clone(),
-        login: Login::Own { home: home.clone() },
+        home: home.clone(),
         program: place.agy.clone(),
         args,
         env: vec![
@@ -266,6 +250,61 @@ async fn prepare_at(
             ),
         ],
     })
+}
+
+/// Where agy keeps a conversation, under a home.
+fn conversation_db(home: &Path, id: &str) -> PathBuf {
+    home.join(".gemini/antigravity-cli/conversations")
+        .join(format!("{id}.db"))
+}
+
+/// The conversation `args` ask agy to resume: `--conversation`, `--resume`
+/// or `-r`, with the id as the next argument or after `=`.
+fn conversation_arg(args: &[String]) -> Option<&str> {
+    const FLAGS: &[&str] = &["--conversation", "--resume", "-r"];
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            return None;
+        }
+        if FLAGS.contains(&arg.as_str()) {
+            return args.next().map(String::as_str);
+        }
+        if let Some((flag, id)) = arg.split_once('=')
+            && FLAGS.contains(&flag)
+        {
+            return Some(id);
+        }
+    }
+    None
+}
+
+/// Refuse to resume conversation `id` on `home` when it is not there but in
+/// the normal home or another account's home, and say how to resume it
+/// where it is. agy would otherwise start in a home that never had it.
+fn check_conversation(place: &Place, home: &Path, account: &str, id: &str) -> Result<()> {
+    if id.is_empty() || id.contains(['/', '\\']) || present(&conversation_db(home, id))? {
+        return Ok(());
+    }
+    if present(&conversation_db(&place.real_home, id))? {
+        bail!(
+            "conversation {id} is in agy's normal home ({}), not {account}'s; resume it with plain `agy --conversation {id}` (`tokeman agy use {account}` first to run it as {account})",
+            paths::tilde(&place.real_home.join(".gemini"))
+        );
+    }
+    if let Ok(entries) = std::fs::read_dir(&place.homes) {
+        for entry in entries.flatten() {
+            let other = entry.path();
+            if other != home && other.is_dir() && present(&conversation_db(&other, id))? {
+                bail!(
+                    "conversation {id} is in the home of {}, not {account}'s; resume it with `tokeman agy run {} --conversation {id}`",
+                    entry.file_name().to_string_lossy(),
+                    entry.file_name().to_string_lossy()
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Make `home` current: owner-only directories, the links, and the token file
@@ -514,13 +553,12 @@ mod tests {
             &client,
             &f.place,
             &account("b@example.com", "1//b"),
-            false,
             vec!["models".into()],
         )
         .await
         .unwrap();
         let home = f.place.homes.join("b@example.com");
-        assert_eq!(launch.login, Login::Own { home: home.clone() });
+        assert_eq!(launch.home, home);
         assert_eq!(
             env(&launch),
             vec![
@@ -613,9 +651,7 @@ mod tests {
         let mut f = fixture().await;
         let client = Client::new();
         let b = account("b@example.com", "1//b");
-        prepare_at(&client, &f.place, &b, false, vec![])
-            .await
-            .unwrap();
+        prepare_at(&client, &f.place, &b, vec![]).await.unwrap();
         let home = f.place.homes.join("b@example.com");
         let token = home.join(TOKEN_FILE);
         // What agy writes after a refresh of the same grant.
@@ -639,9 +675,7 @@ mod tests {
         // A grant that no longer answers is never asked: the file is current.
         f.place.token_url = "http://127.0.0.1:9/token".into();
 
-        prepare_at(&client, &f.place, &b, false, vec![])
-            .await
-            .unwrap();
+        prepare_at(&client, &f.place, &b, vec![]).await.unwrap();
         assert_eq!(std::fs::read_to_string(&token).unwrap(), refreshed);
         assert!(!present(&home.join(".gitconfig")).unwrap());
         assert_eq!(
@@ -678,9 +712,7 @@ mod tests {
         std::os::unix::fs::symlink(&real, &settings).unwrap();
         std::fs::write(&real, r#"{"model":"normal"}"#).unwrap();
 
-        prepare_at(&client, &f.place, &b, false, vec![])
-            .await
-            .unwrap();
+        prepare_at(&client, &f.place, &b, vec![]).await.unwrap();
         assert!(std::fs::read_link(&settings).is_err());
         assert_eq!(
             std::fs::read_to_string(&settings).unwrap(),
@@ -689,9 +721,7 @@ mod tests {
 
         // The normal login changes its model; the session keeps its own.
         std::fs::write(&real, r#"{"model":"changed"}"#).unwrap();
-        prepare_at(&client, &f.place, &b, false, vec![])
-            .await
-            .unwrap();
+        prepare_at(&client, &f.place, &b, vec![]).await.unwrap();
         assert_eq!(
             std::fs::read_to_string(&settings).unwrap(),
             r#"{"model":"normal"}"#
@@ -714,48 +744,92 @@ mod tests {
             r#"{"token":{"refresh_token":"1//old"},"id_token_email":"b@example.com"}"#,
         )
         .unwrap();
-        prepare_at(
-            &client,
-            &f.place,
-            &account("b@example.com", "1//b"),
-            false,
-            vec![],
-        )
-        .await
-        .unwrap();
+        prepare_at(&client, &f.place, &account("b@example.com", "1//b"), vec![])
+            .await
+            .unwrap();
         let file: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(home.join(TOKEN_FILE)).unwrap()).unwrap();
         assert_eq!(file["token"]["refresh_token"], "1//b");
 
-        let error = prepare_at(
-            &client,
-            &f.place,
-            &account("dead", "1//dead"),
-            false,
-            vec![],
-        )
-        .await
-        .unwrap_err();
+        let error = prepare_at(&client, &f.place, &account("dead", "1//dead"), vec![])
+            .await
+            .unwrap_err();
         assert!(format!("{error:#}").contains("revoked"), "{error:#}");
         assert!(!present(&f.place.homes.join("dead")).unwrap());
     }
 
+    fn place_conversation(home: &Path, id: &str) {
+        let db = conversation_db(home, id);
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        std::fs::write(db, "").unwrap();
+    }
+
+    #[test]
+    fn the_conversation_to_resume_is_read_from_each_spelling() {
+        let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            conversation_arg(&args(&["--conversation", "c1"])),
+            Some("c1")
+        );
+        assert_eq!(
+            conversation_arg(&args(&[
+                "--dangerously-skip-permissions",
+                "--conversation=c2"
+            ])),
+            Some("c2")
+        );
+        assert_eq!(conversation_arg(&args(&["-r", "c3"])), Some("c3"));
+        assert_eq!(conversation_arg(&args(&["--resume=c4"])), Some("c4"));
+        assert_eq!(conversation_arg(&args(&["-c"])), None);
+        assert_eq!(
+            conversation_arg(&args(&["--", "--conversation", "c5"])),
+            None
+        );
+    }
+
     #[tokio::test]
-    async fn the_account_agy_already_holds_runs_plain_agy() {
+    async fn a_conversation_kept_elsewhere_is_refused_with_where_it_is() {
         let f = fixture().await;
-        let launch = prepare_at(
-            &Client::new(),
-            &f.place,
-            &account("a@example.com", "1//a"),
-            true,
-            vec!["-c".into()],
-        )
-        .await
-        .unwrap();
-        assert_eq!(launch.login, Login::Normal);
-        assert!(launch.env.is_empty());
-        assert_eq!(launch.args(), ["-c"]);
-        assert!(!present(&f.place.homes).unwrap());
+        let a = account("a@example.com", "1//a");
+        place_conversation(&f.place.real_home, "in-normal");
+        place_conversation(&f.place.homes.join("b@example.com"), "in-b");
+        let refused = |id: &str| {
+            let place = f.place.clone();
+            let a = a.clone();
+            let id = id.to_owned();
+            async move {
+                prepare_at(
+                    &Client::new(),
+                    &place,
+                    &a,
+                    vec!["--conversation".into(), id],
+                )
+                .await
+                .unwrap_err()
+                .to_string()
+            }
+        };
+        let normal = refused("in-normal").await;
+        assert!(normal.contains("agy's normal home"), "{normal}");
+        assert!(normal.contains("agy --conversation in-normal"), "{normal}");
+        let other = refused("in-b").await;
+        assert!(
+            other.contains("tokeman agy run b@example.com --conversation in-b"),
+            "{other}"
+        );
+        // Refused before anything is written for a.
+        assert!(!present(&f.place.homes.join("a@example.com")).unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_conversation_in_the_accounts_own_home_or_nowhere_goes_through() {
+        let f = fixture().await;
+        let home = f.place.homes.join("a@example.com");
+        place_conversation(&home, "mine");
+        // Also in the normal home: the account's own copy wins.
+        place_conversation(&f.place.real_home, "mine");
+        check_conversation(&f.place, &home, "a@example.com", "mine").unwrap();
+        check_conversation(&f.place, &home, "a@example.com", "unknown").unwrap();
     }
 
     #[tokio::test]
@@ -766,7 +840,6 @@ mod tests {
             &Client::new(),
             &f.place,
             &account("b@example.com", "1//b"),
-            false,
             vec![],
         )
         .await
@@ -777,7 +850,7 @@ mod tests {
             ..account("glm", "1//b")
         };
         assert!(
-            prepare_at(&Client::new(), &f.place, &glm, false, vec![])
+            prepare_at(&Client::new(), &f.place, &glm, vec![])
                 .await
                 .is_err()
         );
@@ -804,7 +877,6 @@ mod tests {
             &Client::new(),
             &place,
             &account("b@example.com", "1//b"),
-            false,
             vec!["models".into(), "--x".into()],
         )
         .await

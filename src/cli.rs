@@ -448,8 +448,8 @@ pub enum AgyAction {
     ///
     /// The account gets a home of its own under tokeman's data directory:
     /// its token file, conversations and logs, with links to the rest of
-    /// your home. agy's shared login is not read or written. The account agy
-    /// is already signed in as runs plain agy.
+    /// your home. agy's shared login is not read or written. Every run of an
+    /// account uses its home, even when agy is already signed in as it.
     Run {
         /// The account to run as
         name: String,

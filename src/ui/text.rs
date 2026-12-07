@@ -1961,18 +1961,11 @@ pub fn print_agy_use(report: &crate::providers::antigravity::seat::UseReport) {
 /// The line before `tokeman agy run` hands the terminal to agy, on stderr so
 /// agy's own output stays alone on stdout.
 pub fn print_agy_run(launch: &crate::providers::antigravity::run::Launch) {
-    use crate::providers::antigravity::run::Login;
-    match &launch.login {
-        Login::Normal => eprintln!(
-            "{DIM}agy is signed in as {}; running it as is{RESET}",
-            launch.account
-        ),
-        Login::Own { home } => eprintln!(
-            "{DIM}agy as {} (its own login in {}){RESET}",
-            launch.account,
-            crate::paths::tilde(home)
-        ),
-    }
+    eprintln!(
+        "{DIM}agy as {} (its own login in {}){RESET}",
+        launch.account,
+        crate::paths::tilde(&launch.home)
+    );
 }
 
 /// The line before `tokeman agy launch` hands over: which account won, then

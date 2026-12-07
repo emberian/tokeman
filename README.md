@@ -357,8 +357,11 @@ inside it still find your real home. It has its own conversations (`agy -c`
 there resumes that account's last one), shares your `GEMINI.md`, skills,
 keybindings, hooks, plugins and MCP config, and seeds your CLI settings,
 onboarding state and user config once. Commands agy runs in it cannot reach
-the macOS keychain (git's https credential helper, for example). The account
-agy already holds runs plain `agy`. `agy list` shows these sessions, and
+the macOS keychain (git's https credential helper, for example). Every run of
+an account uses its home, even when agy's normal login is that account, so a
+conversation started there is always found again; `--conversation <id>` for
+one that lives in the normal home or another account's home is refused with
+the command that resumes it where it is. `agy list` shows these sessions, and
 `agy use` does not count them as a reason to refuse.
 
 `--dry-run` says what is running and what would happen, and writes nothing.
