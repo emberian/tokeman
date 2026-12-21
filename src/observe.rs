@@ -224,6 +224,44 @@ struct AdmissionState {
     sessions: BTreeMap<String, SessionBinding>,
     #[serde(default, deserialize_with = "crate::fs::lenient_vec")]
     limits: Vec<ObservedLimit>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::fs::lenient_vec"
+    )]
+    refills: Vec<Refill>,
+}
+
+/// A usage reset that went through. Kept after the walls it lifted are gone,
+/// so a transcript scanned late cannot put one of them back.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Refill {
+    account: String,
+    /// The windows refilled, as the reset endpoint names them (`seven_day`).
+    windows: Vec<String>,
+    at: i64,
+}
+
+impl Refill {
+    /// Whether `limit` is a wall hit before this reset, in a window it refilled.
+    fn lifts(&self, limit: &ObservedLimit) -> bool {
+        self.account == limit.account
+            && limit.observed_at <= self.at
+            && self
+                .windows
+                .iter()
+                .any(|window| match (window.as_str(), limit.window) {
+                    ("five_hour", LimitWindow::Session) => true,
+                    // Fable has its own cap inside the weekly limit.
+                    ("seven_day", LimitWindow::Weekly) => limit.family != Family::Fable,
+                    ("seven_day_overage_included", LimitWindow::Weekly) => {
+                        limit.family == Family::Fable
+                    }
+                    ("seven_day_opus", LimitWindow::Weekly) => limit.family == Family::Opus,
+                    ("seven_day_sonnet", LimitWindow::Weekly) => limit.family == Family::Sonnet,
+                    _ => false,
+                })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -257,6 +295,7 @@ fn lock() -> Result<FileLock> {
 fn prune(state: &mut AdmissionState, now: i64) {
     state.limits.retain(|limit| limit.active_at(now));
     let oldest = now - SESSION_RETENTION.num_seconds();
+    state.refills.retain(|refill| refill.at >= oldest);
     state
         .sessions
         .retain(|_, session| session.observed_at >= oldest);
@@ -523,6 +562,18 @@ fn limit_from_message(
     })
 }
 
+/// Merge scanned rejections, less those a reset has lifted since. Returns how
+/// many describe a newly exhausted window.
+fn merge_scanned(state: &mut AdmissionState, incoming: Vec<ObservedLimit>) -> usize {
+    let mut observed = 0;
+    for limit in incoming {
+        if !state.refills.iter().any(|refill| refill.lifts(&limit)) {
+            observed += usize::from(merge_limit(&mut state.limits, limit));
+        }
+    }
+    observed
+}
+
 /// Merge one rejection; `true` when it describes a newly exhausted window.
 /// Repeated prompts against the same wall keep the first observation.
 fn merge_limit(limits: &mut Vec<ObservedLimit>, incoming: ObservedLimit) -> bool {
@@ -648,11 +699,8 @@ pub fn scan_transcripts(accounts: &[Account]) -> Result<usize> {
         );
         changed |= scanned;
     }
-    let mut observed = 0;
-    for limit in incoming {
-        observed += usize::from(merge_limit(&mut state.limits, limit));
-        changed = true;
-    }
+    changed |= !incoming.is_empty();
+    let observed = merge_scanned(&mut state, incoming);
     if changed {
         save_state(&state)?;
     }
@@ -681,10 +729,7 @@ pub fn scan_transcripts_dry_run(accounts: &[Account]) -> (usize, Vec<ObservedLim
             );
         }
     }
-    let mut observed = 0;
-    for limit in incoming {
-        observed += usize::from(merge_limit(&mut state.limits, limit));
-    }
+    let observed = merge_scanned(&mut state, incoming);
     (observed, state.limits)
 }
 
@@ -848,6 +893,29 @@ pub fn clear_quarantine(account: &str, family: Option<Family>) -> Result<usize> 
         save_state(&state)?;
     }
     Ok(removed)
+}
+
+/// Record that a reset refilled `windows` of `account` at `at`, and drop the
+/// limits it lifted, observed or manual. Returns how many went.
+pub fn record_refill(account: &str, windows: &[String], at: i64) -> Result<usize> {
+    let _lock = lock()?;
+    let mut state = load_state();
+    prune(&mut state, Utc::now().timestamp());
+    let removed = refill(&mut state, account, windows, at);
+    save_state(&state)?;
+    Ok(removed)
+}
+
+fn refill(state: &mut AdmissionState, account: &str, windows: &[String], at: i64) -> usize {
+    let refill = Refill {
+        account: account.into(),
+        windows: windows.to_vec(),
+        at,
+    };
+    let before = state.limits.len();
+    state.limits.retain(|limit| !refill.lifts(limit));
+    state.refills.push(refill);
+    before - state.limits.len()
 }
 
 /// The hook's record for a live process, matched by pid and start time
@@ -1482,6 +1550,13 @@ mod tests {
             .map(|session| (session.session_id.clone(), session))
             .collect(),
             limits: vec![until(now + 1), until(now), until(now - 1)],
+            refills: [now - fortnight, now - fortnight - 1]
+                .map(|at| Refill {
+                    account: "ember".into(),
+                    windows: vec!["seven_day".into()],
+                    at,
+                })
+                .to_vec(),
         };
         prune(&mut state, now);
         assert_eq!(
@@ -1492,6 +1567,70 @@ mod tests {
             state.limits.iter().map(|l| l.resets_at).collect::<Vec<_>>(),
             [now + 1]
         );
+        assert_eq!(
+            state.refills.iter().map(|r| r.at).collect::<Vec<_>>(),
+            [now - fortnight]
+        );
+    }
+
+    #[test]
+    fn a_reset_lifts_the_walls_before_it_and_a_late_scan_does_not_restore_them() {
+        let wall = |account: &str, family, model, window, observed_at| ObservedLimit {
+            account: account.into(),
+            observed_at,
+            resets_at: 9_000,
+            source: LimitSource::Observed,
+            ..limit(family, model, window)
+        };
+        let weekly = LimitWindow::Weekly;
+        let opus = |at| wall("ember", Family::Opus, Some("claude-opus-5-5"), weekly, at);
+        let fable = |at| wall("ember", Family::Fable, Some("claude-fable-5-2"), weekly, at);
+        let session = wall("ember", Family::General, None, LimitWindow::Session, 100);
+        let other = wall("second", Family::Opus, None, weekly, 100);
+        let state = || AdmissionState {
+            limits: vec![opus(100), fable(100), session.clone(), other.clone()],
+            ..AdmissionState::default()
+        };
+        let windows = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+
+        // Each window lifts its own walls, on its own account.
+        for (names, left) in [
+            (
+                &["seven_day", "seven_day_overage_included"][..],
+                vec![session.clone(), other.clone()],
+            ),
+            (
+                &["seven_day"],
+                vec![fable(100), session.clone(), other.clone()],
+            ),
+            (
+                &["seven_day_overage_included"],
+                vec![opus(100), session.clone(), other.clone()],
+            ),
+            (&["five_hour"], vec![opus(100), fable(100), other.clone()]),
+            (&["seven_day_cowork"], state().limits),
+        ] {
+            let mut state = state();
+            let removed = refill(&mut state, "ember", &windows(names), 200);
+            assert_eq!(state.limits, left, "{names:?}");
+            assert_eq!(removed, 4 - left.len(), "{names:?}");
+        }
+
+        // A rejection from before the reset, read after it, stays lifted even
+        // through the state file; one from after the reset is a new wall.
+        let mut state = state();
+        refill(&mut state, "ember", &windows(&["seven_day"]), 200);
+        let mut state: AdmissionState =
+            serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert_eq!(merge_scanned(&mut state, vec![opus(150), opus(200)]), 0);
+        assert!(
+            !state
+                .limits
+                .iter()
+                .any(|l| l.family == Family::Opus && l.account == "ember")
+        );
+        assert_eq!(merge_scanned(&mut state, vec![opus(150), opus(201)]), 1);
+        assert!(state.limits.contains(&opus(201)));
     }
 
     #[test]

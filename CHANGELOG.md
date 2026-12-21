@@ -28,6 +28,14 @@
   that reads its output as it comes. A stalled Keychain call no longer holds
   the rotation lock without limit.
 
+### Resets
+
+- `tokeman claude reset` drops the observed rejections and quarantines of the
+  windows it refilled. Before, an account at 100% after a reset kept showing
+  `Opus 5.5 weekly rejected until ...` and was ranked as having no room for
+  that model until the old reset date. A rejection from before the reset that
+  is read from a transcript afterwards is ignored too.
+
 ### Devin and Grok Build
 
 - Two more services are read beside GLM and Kimi: `tokeman devin` and

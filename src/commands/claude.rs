@@ -9,6 +9,7 @@ use crate::anthropic::profile::{Cache, Endpoint, ReadPolicy};
 use crate::anthropic::{Client, oauth, resets};
 use crate::claims::{Journal, Pending};
 use crate::daemon;
+use crate::observe;
 use crate::quota::Service;
 
 /// Add an account with a `claude setup-token` key.
@@ -402,13 +403,17 @@ pub async fn reset_plan(
     })
 }
 
-/// Claim the reset `plan` describes.
+/// Claim the reset `plan` describes, and forget the rejections it lifts.
 pub async fn reset_claim(plan: &ResetPlan) -> Result<resets::ClaimResponse> {
+    // A resent claim may answer that the first request already went through.
+    let sent_before = Journal::default()
+        .pending(Service::Claude, &plan.account.name)?
+        .map(|pending| pending.sent_at);
     let grant_id = match &plan.choice {
         ResetChoice::Session => None,
         ResetChoice::Grant(grant) => Some(grant.id.as_str()),
     };
-    resets::claim(
+    let response = resets::claim(
         Client::shared(),
         &plan.account,
         grant_id,
@@ -416,7 +421,41 @@ pub async fn reset_claim(plan: &ResetPlan) -> Result<resets::ClaimResponse> {
         &Cache::default(),
         now(),
     )
-    .await
+    .await?;
+    if let Some((windows, at)) = refilled(&plan.choice, &response, sent_before, now()) {
+        // The reset is spent whatever happens to this record.
+        if let Err(error) = observe::record_refill(&plan.account.name, &windows, at) {
+            eprintln!(
+                "the reset went through, but its old rejections were not cleared ({error:#}); run `tokeman rotate clear-quarantine {}`",
+                plan.account.name
+            );
+        }
+    }
+    Ok(response)
+}
+
+/// The windows a claim refilled and when; `None` when it refilled nothing, or
+/// at a time that is not known.
+fn refilled(
+    choice: &ResetChoice,
+    response: &resets::ClaimResponse,
+    sent_before: Option<i64>,
+    now: i64,
+) -> Option<(Vec<String>, i64)> {
+    let at = match response.result {
+        resets::ClaimResult::Reset => now,
+        resets::ClaimResult::AlreadyUsed => sent_before?,
+        _ => return None,
+    };
+    let windows = if !response.cleared.is_empty() {
+        response.cleared.clone()
+    } else {
+        match choice {
+            ResetChoice::Session => vec!["five_hour".to_owned()],
+            ResetChoice::Grant(grant) => grant.clears.clone(),
+        }
+    };
+    Some((windows, at))
 }
 
 /// Forget `name`'s pending grant claim; the claim that was forgotten.
@@ -427,6 +466,32 @@ pub fn reset_clear(name: &str) -> Result<Option<Pending>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_claim_that_went_through_refills_and_at_the_time_it_was_sent() {
+        let answer = |result: &str, cleared: &[&str]| -> resets::ClaimResponse {
+            serde_json::from_value(serde_json::json!({"result": result, "cleared": cleared}))
+                .unwrap()
+        };
+        let session = ResetChoice::Session;
+        let weekly = vec!["seven_day".to_owned()];
+        assert_eq!(
+            refilled(&session, &answer("reset", &["seven_day"]), None, 50),
+            Some((weekly.clone(), 50))
+        );
+        assert_eq!(
+            refilled(&session, &answer("reset", &[]), None, 50),
+            Some((vec!["five_hour".to_owned()], 50))
+        );
+        let used = answer("already_used", &["seven_day"]);
+        assert_eq!(refilled(&session, &used, Some(20), 50), Some((weekly, 20)));
+        assert_eq!(refilled(&session, &used, None, 50), None);
+        for refused in ["not_limited", "cooldown", "unavailable", "something_new"] {
+            let refused = answer(refused, &["seven_day"]);
+            assert_eq!(refilled(&session, &refused, Some(20), 50), None);
+        }
+    }
+
     use crate::testing::{HOUR_MS, login_account};
 
     #[test]
