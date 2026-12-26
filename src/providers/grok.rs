@@ -405,7 +405,7 @@ fn parse_billing(body: &str) -> Result<Billing, ReadError> {
     let legacy = config.monthly_limit.as_ref().and_then(|limit| {
         let limit = limit.cents();
         let used = config.used.as_ref().map_or(0, Cent::cents);
-        (limit > 0).then(|| used as f64 / limit as f64)
+        (limit > 0).then_some(used as f64 / limit as f64)
     });
     // A period with neither number has used nothing: the zero was omitted.
     let used = percent.or(legacy).or(has_period.then_some(0.0));
