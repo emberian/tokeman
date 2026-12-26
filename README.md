@@ -131,6 +131,7 @@ tokeman claude idle <name> [--reason r]  # set an account aside: nothing is sent
 tokeman claude wake <name>               # put an idle account back in rotation
 tokeman claude reset [<name>]            # choose a usage-limit reset, review, then confirm
 tokeman claude launch [--auto] [-- claude args]   # pick the default, then start claude
+tokeman claude run <name> [claude args]  # start claude on one account, beside the default
 ```
 
 An account whose organization stops allowing OAuth (its subscription is not
@@ -151,6 +152,21 @@ A setup token is inference-only: a session running on one cannot send
 `/feedback`, use Remote Control, or read profile usage. When an account has
 both, the login is used and the setup token is kept for the day the login is
 refused.
+
+`tokeman claude run <name>` starts Claude Code on that account whatever the
+default is, and the default does not move. The session gets a config
+directory of its own, `~/.local/share/tokeman/claude-homes/<name>/`, whose
+`settings.json` carries the account's credential and which links to the
+`CLAUDE.md`, skills, commands, agents, projects, plugins and key bindings of
+`~/.claude`. A login's access token lasts eight hours and stops working the
+moment the login is renewed, so the service writes the account's new
+credential into that `settings.json` at every renewal, and looks every 20
+seconds for a home that fell behind. Claude Code reloads the file and sends
+the new token from its next request, so a session started days ago keeps
+working with nobody touching it. A request refused in between waits up to
+two minutes for the file to change. This needs the background service: with
+it stopped, a `claude run` session lasts as long as the token it started
+with.
 
 On macOS, tokeman sets aside Claude Code's saved `/login` while managing the
 default and restores it on pause or uninstall. Both tools use
@@ -521,6 +537,7 @@ fleet view gives it.
 | `~/.config/tokeman/agy-login-backup.json` | The agy login the last `agy use` replaced |
 | `~/.config/tokeman/codex-seats.json` | The running Codexes holding a token tokeman pushed: which account, the token's fingerprint and expiry, the last failed renewal |
 | `~/.config/tokeman/codex-moves.jsonl` | Each move of a running Codex: when, which home, from and to which account, who asked |
+| `~/.local/share/tokeman/claude-homes/<account>/` | The config directory of that account's `tokeman claude run` sessions: a `settings.json` with its current credential, and links into `~/.claude` |
 | `~/.local/share/tokeman/agy-homes/<account>/` | The home of a `tokeman agy run` session: its login file and conversations |
 | `~/.local/share/tokeman/snapshots.db` | Read history (sqlite): one row per reading that differs from the last, or per ten minutes |
 | `~/.local/share/tokeman/snapshots.db.pre-0.4` | The history as 0.3 left it, kept by `tokeman history compact`; delete it when you no longer want it |

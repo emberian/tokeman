@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+### Pinned sessions outlive a renewal
+
+- A `tokeman claude run <name>` session keeps working across the renewal of
+  its account's login. Renewing a login revokes its access token, and the
+  new one was written to `~/.claude/settings.json` only: every session
+  started with `claude run` kept the old token and was refused at its next
+  request (`OAuth token revoked · Please run /login`), eight hours after the
+  renewal before its launch at the latest. The account's new credential is
+  now written to its home under `~/.local/share/tokeman/claude-homes/` as
+  soon as it is stored, and the service looks every 20 seconds for a home
+  that offers anything else (after a browser login, or a renewal made by an
+  older build). Claude Code reloads the file, so a running session sends the
+  new token from its next request, and one that was already refused answers
+  its next prompt. A login refused for good moves the home to the account's
+  setup key, as it moves the default.
+- A renewal of the default's login re-offers the default at once, as the same
+  account. Since 0.3.0 the re-offer looked for the account holding the token
+  in `settings.json` after that token had been replaced, found none, and
+  left the default on a revoked token until the next cycle seated an account
+  from scratch (`switch /login -> ...` in the log after every renewal),
+  which could move every session to another account for no reason.
+- `tokeman claude run` writes the home under the rotation lock, from the
+  account file as it is then, so a launch racing a renewal cannot leave the
+  home on the token the renewal just replaced.
+
 ### Idle accounts, and fewer requests
 
 - An account whose organization answers `oauth_not_allowed_for_organization`

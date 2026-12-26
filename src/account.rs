@@ -478,7 +478,7 @@ impl Fleet {
         Self::load_from(&paths::accounts_file())
     }
 
-    fn load_from(path: &Path) -> Result<Self> {
+    pub(crate) fn load_from(path: &Path) -> Result<Self> {
         let Some(contents) = read_if_present(path)? else {
             return Ok(Self::default());
         };
@@ -507,7 +507,7 @@ impl Fleet {
     /// [`Fleet::update`] of the account file at `path` under the lock at
     /// `lock`: the file is read after the lock is held and written before
     /// it is released.
-    fn update_at<T>(
+    pub(crate) fn update_at<T>(
         path: &Path,
         lock: &Path,
         mutate: impl FnOnce(&mut Self) -> Result<T>,

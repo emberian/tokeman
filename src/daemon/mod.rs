@@ -143,6 +143,7 @@ pub async fn run() -> Result<()> {
     let mut notifier = notify::Notifier::default();
     let mut codex_mover = codex::Mover::default();
     let mut last_paused_claude_poll: Option<Instant> = None;
+    let mut pinned_trouble: Vec<String> = Vec::new();
     let stop = shutdown_signal();
     tokio::pin!(stop);
 
@@ -170,6 +171,24 @@ pub async fn run() -> Result<()> {
                 continue;
             }
         };
+        // A pinned home that fell behind its account (a browser login, a
+        // renewal by another build, a write that failed) is caught up here.
+        // Trouble is logged when it changes, not on every wake.
+        let lines = crate::claude::run::reoffer(&fleet).unwrap_or_else(|error| {
+            vec![format!(
+                "ERROR could not re-offer credentials to the pinned homes: {error:#}"
+            )]
+        });
+        let (trouble, done): (Vec<String>, Vec<String>) = lines
+            .into_iter()
+            .partition(|line| line.starts_with("ERROR"));
+        for line in done
+            .iter()
+            .chain(trouble.iter().filter(|line| !pinned_trouble.contains(line)))
+        {
+            log(line);
+        }
+        pinned_trouble = trouble;
         // Runs in its own task; the cycle below never waits on it.
         for line in services_poller.tick(&fleet).await {
             log(&line);

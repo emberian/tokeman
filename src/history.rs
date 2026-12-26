@@ -159,10 +159,15 @@ fn load_from_checked(path: &Path) -> Result<Vec<Event>> {
 /// Append one event. Callers hold the rotation lock, so appends never
 /// interleave with compaction.
 pub fn append(event: &Event) -> Result<()> {
-    append_to(&paths::credential_history(), event, COMPACT_ABOVE_BYTES)
+    append_to(&paths::credential_history(), event)
 }
 
-fn append_to(path: &Path, event: &Event, compact_above: u64) -> Result<()> {
+/// [`append`] to the history file at `path`.
+pub(crate) fn append_to(path: &Path, event: &Event) -> Result<()> {
+    append_within(path, event, COMPACT_ABOVE_BYTES)
+}
+
+fn append_within(path: &Path, event: &Event, compact_above: u64) -> Result<()> {
     append_line(path, &serde_json::to_string(event)?)?;
     if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) > compact_above {
         compact(path, event.at)?;
@@ -251,14 +256,14 @@ mod tests {
         let now = 100 * DAY;
         for (age_days, account) in [(40, "a"), (35, "b"), (10, "c")] {
             let old = event(now - age_days * DAY, account, account, None);
-            append_to(&path, &old, u64::MAX).unwrap();
+            append_within(&path, &old, u64::MAX).unwrap();
         }
         assert_eq!(
             load_from(&path).len(),
             3,
             "below the size, nothing is dropped"
         );
-        append_to(&path, &event(now, "d", "d", None), 0).unwrap();
+        append_within(&path, &event(now, "d", "d", None), 0).unwrap();
         let kept = load_from(&path);
         let accounts: Vec<_> = kept.iter().filter_map(|e| e.account.as_deref()).collect();
         assert_eq!(accounts, ["b", "c", "d"]);
@@ -270,19 +275,19 @@ mod tests {
         // A revocation between the pre-cutoff offer and cutoff never causes
         // compaction to forget the active offer.
         let revoke_path = dir.path().join("revoke-history.jsonl");
-        append_to(
+        append_within(
             &revoke_path,
             &event(now - 35 * DAY, "offered", "fp1", None),
             u64::MAX,
         )
         .unwrap();
-        append_to(
+        append_within(
             &revoke_path,
             &Event::revoke(now - 32 * DAY, "other", "secret"),
             u64::MAX,
         )
         .unwrap();
-        append_to(&revoke_path, &event(now, "later", "fp2", None), 0).unwrap();
+        append_within(&revoke_path, &event(now, "later", "fp2", None), 0).unwrap();
         let kept_after_revoke = load_from(&revoke_path);
         assert_eq!(
             account_at(&kept_after_revoke, now - 30 * DAY),

@@ -87,6 +87,8 @@ src/
     settings.rs  ~/.claude/settings.json env block: install, clear, inspect (the only writer, 0600)
     keychain.rs  macOS: capture, suppress and restore the /login Keychain record
     sessions.rs  live Claude processes (bounded census) and which account each spends
+    run.rs       `tokeman claude run`: a per-account config home under paths::claude_homes (its own settings.json,
+                 links into ~/.claude), and the re-offer that keeps each home on its account's current credential
   codex/
     mod.rs       client (HTTP/1.1 + edge-only cookie jar), edge-challenge detection
     auth.rs      auth.json read/write, `.json.lock` flock, atomic symlink seating (`--into`)
@@ -131,7 +133,8 @@ src/
     cadence.rs   typed on-disk cycle state: last probe, mode, interval, backoff, carried samples
     lock.rs      the rotation lock, the pause marker, and the daemon's lifetime lock (held = service alive)
     log.rs       the rotation log
-    refresh.rs   the login refresh sweep
+    refresh.rs   the login refresh sweep; after each account's change, the re-offer of its new credential to
+                 settings.json (when it is the default) and to its pinned home
     services.rs  the service-quota poll: its own task every services_interval_secs; rotation never waits on it
     notify.rs    the notification round: its own task every two minutes; the ledger of what was told (the only writer
                  of notified.json); the bounded osascript / notify-send delivery
@@ -446,6 +449,12 @@ owner-only.
   `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_OAUTH_SCOPES`,
   `CLAUDE_CODE_OAUTH_401_WAIT_MS`, `TOKEMAN_ACCOUNT`, and the SessionStart
   hook command `tokeman rotate observe-session --pid "$PPID"`.
+- `~/.local/share/tokeman/claude-homes/<account>/settings.json`: a copy of
+  `~/.claude/settings.json` taken at the last `tokeman claude run <account>`,
+  with that account's credential in the same four env keys. Written at each
+  launch, after each renewal of the account's login, and by the service's
+  wake when it offers anything but the account's current credential. The
+  directory is the account's: its name says whose credential belongs there.
 - `snapshots.db` (sqlite, WAL):
   - `readings(id, service, account, at, reading)`: one JSON `Reading` per
     row, indexed `(service, account, at)`. **Growth rule:** a row is written
@@ -529,6 +538,15 @@ owner-only.
 - A refresh revokes the access token it replaces within seconds. The token
   endpoint reports `refresh_token_expires_in`, and refreshes do not extend
   it.
+- A running Claude Code watches the `settings.json` of its
+  `CLAUDE_CONFIG_DIR`, writes a changed `env` block over its process
+  environment (so the file beats the `CLAUDE_CODE_OAUTH_TOKEN` it was
+  started with), and sends the token found there from its next request.
+  With `CLAUDE_CODE_OAUTH_401_WAIT_MS` set, a request refused with 401 waits
+  that long for the file to offer a different token, twice, before the
+  session reports `OAuth token revoked`; the session's next request after
+  the file changes succeeds, also after that report (Claude Code 2.1.358,
+  observed 2026-12-26). It never renews a token it was given this way.
 - Anthropic's OAuth and usage endpoints answer only a client that identifies
   as Claude Code: premium models refuse subscription tokens otherwise, and
   the reset programs are eligible only for that user agent.

@@ -14,9 +14,13 @@ impl RotationLock {
     /// Blocks until held. A daemon cycle can own the lock for a network
     /// timeout, so a command that has to wait says so instead of looking hung.
     pub fn acquire() -> Result<Self> {
+        Self::acquire_at(&paths::rotation_lock())
+    }
+
+    pub(crate) fn acquire_at(path: &std::path::Path) -> Result<Self> {
         Ok(Self {
             _lock: FileLock::acquire_announced(
-                &paths::rotation_lock(),
+                path,
                 "the rotation lock (another tokeman holds it, usually the daemon mid-cycle)",
             )?,
         })
@@ -32,9 +36,13 @@ pub struct RefreshLock {
 
 impl RefreshLock {
     pub fn acquire() -> Result<Self> {
+        Self::acquire_at(&paths::refresh_lock())
+    }
+
+    pub(crate) fn acquire_at(path: &std::path::Path) -> Result<Self> {
         Ok(Self {
             _lock: FileLock::acquire_announced(
-                &paths::refresh_lock(),
+                path,
                 "the refresh lock (another tokeman is renewing a login)",
             )?,
         })
