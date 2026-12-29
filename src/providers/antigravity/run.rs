@@ -22,6 +22,9 @@
 //! touches the normal login's. The home is refreshed on every run; only
 //! links tokeman made are ever removed.
 //!
+//! A unified login can take precedence over the file above. Verify the
+//! effective identity with agy itself before announcing or starting a run.
+//!
 //! A running session refreshes its access token into its own file. Google
 //! does not rotate refresh tokens, so tokeman's stored grant stays valid.
 
@@ -100,8 +103,13 @@ impl Launch {
     }
 
     fn command(&self) -> std::process::Command {
-        let mut command = std::process::Command::new(&self.program);
+        let mut command = self.in_home();
         command.args(&self.args);
+        command
+    }
+
+    fn in_home(&self) -> std::process::Command {
+        let mut command = std::process::Command::new(&self.program);
         for (key, value) in &self.env {
             command.env(key, value);
         }
@@ -214,29 +222,39 @@ async fn prepare_at(
         })?;
     let token_file = home.join(TOKEN_FILE);
     // A file on this grant is kept: agy refreshes its access token itself.
+    let expected = [Some(account.name.as_str()), account.label.as_deref()]
+        .into_iter()
+        .flatten()
+        .find(|name| name.contains('@'));
     let current = read_if_present(&token_file)?
         .and_then(|text| parse_cli_grant(&text).ok().flatten())
-        .is_some_and(|held| held.refresh_token.as_deref() == Some(refresh_token.as_str()));
-    let token_text = if current {
-        None
+        .filter(|held| held.refresh_token.as_deref() == Some(refresh_token.as_str()))
+        .filter(|held| expected.is_none_or(|email| email.eq_ignore_ascii_case(&held.name)));
+    let (email, token_text) = if let Some(held) = current {
+        (held.name, None)
     } else {
         let grant = grant::exchange(client, &place.token_url, &refresh_token)
             .await
             .map_err(|error| anyhow::anyhow!("{error}"))?;
         let email = grant
             .email()
-            .or_else(|| account.name.contains('@').then(|| account.name.clone()))
+            .or_else(|| expected.map(str::to_owned))
             .with_context(|| format!("Google did not say which account '{}' is", account.name))?;
-        Some(slot_values(&grant, &refresh_token, &email, Local::now())?.1)
+        if let Some(wanted) = expected
+            && !wanted.eq_ignore_ascii_case(&email)
+        {
+            bail!(
+                "Google identified {email} for {wanted}. Check the registration with `tokeman agy login {wanted}`"
+            );
+        }
+        let text = slot_values(&grant, &refresh_token, &email, Local::now())?.1;
+        (email, Some(text))
     };
-    let (furnishing, furnished) = (place.clone(), home.clone());
-    tokio::task::spawn_blocking(move || furnish(&furnishing, &furnished, token_text.as_deref()))
-        .await??;
     let ssh_tty = place
         .ssh_tty
         .clone()
         .unwrap_or_else(|| OsString::from("/dev/tty"));
-    Ok(Launch {
+    let launch = Launch {
         account: account.name.clone(),
         home: home.clone(),
         program: place.agy.clone(),
@@ -249,7 +267,13 @@ async fn prepare_at(
                 place.real_home.clone().into_os_string(),
             ),
         ],
+    };
+    let place = place.clone();
+    tokio::task::spawn_blocking(move || {
+        furnish(&place, &launch, &email, token_text.as_deref())?;
+        Ok(launch)
     })
+    .await?
 }
 
 /// Where agy keeps a conversation, under a home.
@@ -309,7 +333,8 @@ fn check_conversation(place: &Place, home: &Path, account: &str, id: &str) -> Re
 
 /// Make `home` current: owner-only directories, the links, and the token file
 /// when `token_text` is given. One tokeman at a time per home.
-fn furnish(place: &Place, home: &Path, token_text: Option<&str>) -> Result<()> {
+fn furnish(place: &Place, launch: &Launch, email: &str, token_text: Option<&str>) -> Result<()> {
+    let home = &launch.home;
     std::fs::create_dir_all(&place.homes)
         .with_context(|| format!("failed to create {}", place.homes.display()))?;
     set_mode(&place.homes, 0o700)?;
@@ -330,6 +355,85 @@ fn furnish(place: &Place, home: &Path, token_text: Option<&str>) -> Result<()> {
     seed_copies(&place.real_home.join(".gemini"), &home.join(".gemini"))?;
     if let Some(text) = token_text {
         write_atomic(&home.join(TOKEN_FILE), text.as_bytes(), 0o600)?;
+    }
+    verify_login(launch, email)
+}
+
+/// Use the same executable and environment as the real run, without passing
+/// any of the user's arguments. Never echo unrecognized subprocess output.
+fn login_email(launch: &Launch) -> Result<Option<String>> {
+    let output = launch
+        .in_home()
+        .args(["login", "--status"])
+        .output()
+        .context("could not run `agy login --status`")?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if output.status.success() {
+        for line in stdout.lines().chain(stderr.lines()) {
+            if let Some(email) = line
+                .trim()
+                .strip_prefix("Signed in as ")
+                .and_then(|rest| rest.split_whitespace().next())
+                .filter(|email| email.contains('@'))
+            {
+                return Ok(Some(email.to_owned()));
+            }
+        }
+    } else if stderr.contains("not signed in") || stdout.contains("not signed in") {
+        return Ok(None);
+    }
+    bail!(
+        "could not verify {} with `agy login --status` ({})",
+        launch.account,
+        output.status
+    )
+}
+
+/// agy 1.6.5 consults the unified login ahead of the private token. Leaving
+/// just its marker makes agy report “not signed in”. Preserve the pair in
+/// the same home, under the home lock, and require a fresh positive check.
+fn verify_login(launch: &Launch, expected: &str) -> Result<()> {
+    let matches = |email: &Option<String>| {
+        email
+            .as_ref()
+            .is_some_and(|e| e.eq_ignore_ascii_case(expected))
+    };
+    let mut actual = login_email(launch)?;
+    if matches(&actual) {
+        return Ok(());
+    }
+    let dir = launch.home.join(".gemini/antigravity-cli");
+    let files = [
+        "antigravity-oauth-token-unified",
+        "antigravity-oauth-token-unified-session",
+    ];
+    if present(&dir.join(files[0]))? || present(&dir.join(files[1]))? {
+        let backup = tempfile::Builder::new()
+            .prefix(".prior-login.")
+            .tempdir_in(&dir)?;
+        set_mode(backup.path(), 0o700)?;
+        let backup = backup.keep();
+        for name in files {
+            let path = dir.join(name);
+            if present(&path)? {
+                std::fs::rename(&path, backup.join(name)).with_context(|| {
+                    format!("could not move {} to {}", path.display(), backup.display())
+                })?;
+            }
+        }
+        eprintln!(
+            "Saved the conflicting agy login in {}",
+            paths::tilde(&backup)
+        );
+        actual = login_email(launch)?;
+    }
+    if !matches(&actual) {
+        bail!(
+            "refusing to start agy for {expected}: `agy login --status` reports {} in {}",
+            actual.as_deref().unwrap_or("no login"),
+            paths::tilde(&launch.home)
+        );
     }
     Ok(())
 }
@@ -522,8 +626,32 @@ mod tests {
             "the normal login",
         )
         .unwrap();
+        let agy = dir.path().join("agy");
+        std::fs::write(
+            &agy,
+            r#"#!/bin/sh
+if [ "$*" != "login --status" ]; then
+    printf '%s|%s|%s\n' "$HOME" "$SSH_TTY" "$*"
+    exit 0
+fi
+cd "$HOME/.gemini/antigravity-cli" || exit 2
+login=antigravity-oauth-token-unified
+if [ -f "$login-session" ] && [ ! -f "$login" ]; then
+    echo 'Error: not signed in' >&2
+    exit 1
+fi
+if [ -f "$login" ]; then
+    email=$(cat "$login")
+else
+    email=b@example.com
+fi
+echo "Signed in as $email (Google OAuth)."
+"#,
+        )
+        .unwrap();
+        set_mode(&agy, 0o755).unwrap();
         let place = Place {
-            agy: "/opt/agy".into(),
+            agy: agy.into(),
             token_url: token_server().await,
             homes: dir.path().join("homes"),
             real_home: real,
@@ -568,7 +696,7 @@ mod tests {
             ]
         );
         assert_eq!(launch.args(), ["models"]);
-        assert_eq!(launch.program(), "/opt/agy");
+        assert_eq!(launch.program(), f.place.agy);
 
         let token = home.join(TOKEN_FILE);
         let file: serde_json::Value =
@@ -758,6 +886,72 @@ mod tests {
         assert!(!present(&f.place.homes.join("dead")).unwrap());
     }
 
+    #[tokio::test]
+    async fn unified_login_is_checked_even_when_the_private_file_is_current() {
+        let f = fixture().await;
+        let client = Client::new();
+        let b = account("b@example.com", "1//b");
+        let launch = prepare_at(&client, &f.place, &b, vec![]).await.unwrap();
+        let dir = launch.home.join(".gemini/antigravity-cli");
+        let unified = dir.join("antigravity-oauth-token-unified");
+        let marker = dir.join("antigravity-oauth-token-unified-session");
+        std::fs::write(&unified, "a@example.com").unwrap();
+        std::fs::write(&marker, "").unwrap();
+        let run = prepare_at(&client, &f.place, &b, vec!["--no-server".into()])
+            .await
+            .unwrap();
+        assert_eq!(login_email(&run).unwrap().as_deref(), Some("b@example.com"));
+        assert!(!unified.exists() && !marker.exists());
+        let backup = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().starts_with(".prior-login."))
+            .unwrap()
+            .path();
+        assert_eq!(mode(&backup), 0o700);
+        assert_eq!(
+            std::fs::read_to_string(backup.join(unified.file_name().unwrap())).unwrap(),
+            "a@example.com"
+        );
+        assert!(backup.join(marker.file_name().unwrap()).exists());
+
+        std::fs::write(&marker, "").unwrap();
+        prepare_at(&client, &f.place, &b, vec![]).await.unwrap();
+        assert!(!marker.exists());
+        std::fs::write(&unified, "B@example.com").unwrap();
+        std::fs::write(&marker, "").unwrap();
+        prepare_at(&client, &f.place, &b, vec![]).await.unwrap();
+        assert!(unified.exists() && marker.exists());
+    }
+
+    #[tokio::test]
+    async fn a_mismatch_after_repair_or_in_the_registration_blocks_launch() {
+        let f = fixture().await;
+        let client = Client::new();
+        let dir = f.place.homes.join("a@example.com/.gemini/antigravity-cli");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("antigravity-oauth-token-unified"), "c@example.com").unwrap();
+        let error = prepare_at(&client, &f.place, &account("a@example.com", "1//a"), vec![])
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("reports b@example.com"),
+            "{error}"
+        );
+        let error = prepare_at(&client, &f.place, &account("a@example.com", "1//b"), vec![])
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Google identified b@example.com"),
+            "{error}"
+        );
+        let mut alias = account("work", "1//b");
+        alias.label = Some("b@example.com".into());
+        prepare_at(&client, &f.place, &alias, vec![]).await.unwrap();
+    }
+
     fn place_conversation(home: &Path, id: &str) {
         let db = conversation_db(home, id);
         std::fs::create_dir_all(db.parent().unwrap()).unwrap();
@@ -859,20 +1053,7 @@ mod tests {
     #[tokio::test]
     async fn the_started_agy_gets_exactly_the_home_and_tty_and_the_arguments() {
         let f = fixture().await;
-        let probe = f.dir.path().join("agy");
-        std::fs::write(
-            &probe,
-            "#!/bin/sh\nprintf '%s|%s|%s\\n' \"$HOME\" \"$SSH_TTY\" \"$*\"\n",
-        )
-        .unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let place = Place {
-            agy: probe.into(),
-            ..f.place.clone()
-        };
+        let place = f.place;
         let launch = prepare_at(
             &Client::new(),
             &place,

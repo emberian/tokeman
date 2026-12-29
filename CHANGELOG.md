@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Antigravity account selection
+
+- `tokeman agy run` and `agy launch` verify the email agy reports before
+  starting a session. A stale unified login could previously send requests
+  to another account while saving conversations in the requested home.
+  Tokeman backs up conflicting unified login files in that home and checks
+  again. If it cannot confirm the account, it stops before launching.
+
 ### Pinned sessions outlive a renewal
 
 - A `tokeman claude run <name>` session keeps working across the renewal of

@@ -380,6 +380,15 @@ one that lives in the normal home or another account's home is refused with
 the command that resumes it where it is. `agy list` shows these sessions, and
 `agy use` does not count them as a reason to refuse.
 
+Before starting a session, `agy run` and `agy launch` check the email from
+`agy login --status` in the selected home. An older unified login can take
+precedence over the account's private login. If the email differs or agy
+reports no login, tokeman moves any unified login and its marker into an
+owner-only `.prior-login.*` directory under that home's
+`.gemini/antigravity-cli/` and checks again. The session starts only after
+agy confirms the expected email. Already running clients may still hold their
+previous login in memory.
+
 `--dry-run` says what is running and what would happen, and writes nothing.
 
 ## GLM and Kimi
